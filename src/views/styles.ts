@@ -258,10 +258,7 @@ tr.faded td { opacity: .55; }
 .tile.new { border-style: dashed; border-width: 2px; align-items: center; justify-content: center; min-height: 200px; color: var(--muted); font-weight: 650; gap: 8px; background: transparent; }
 
 /* The generated cover art: soft light from the brand colour. */
-.art { background-color: var(--accent);
-  background-image: radial-gradient(120% 90% at 100% 0%, color-mix(in oklab, var(--accent) 55%, white) 0%, transparent 55%),
-    radial-gradient(90% 120% at 0% 100%, color-mix(in oklab, var(--accent) 60%, black) 0%, transparent 60%),
-    radial-gradient(60% 60% at 70% 80%, color-mix(in oklab, var(--accent) 70%, #f3c26b) 0%, transparent 70%); }
+.art { background-color: var(--accent); }
 .art.img { background-size: cover; background-position: center; }
 
 /* ---------- The proposal, as the client sees it ---------- */
@@ -270,22 +267,19 @@ body.doc { background: var(--surface); }
 .doc-top { position: absolute; inset: 0 0 auto; z-index: 5; color: #fff; }
 .doc-top .wrap { display: flex; align-items: center; justify-content: space-between; height: 72px; max-width: 1200px; }
 .doc-top .brand { color: #fff; }
-.doc-top .brand-mark { background: rgb(255 255 255 / .18); color: #fff; backdrop-filter: blur(6px); }
-.doc-top .btn { background: rgb(255 255 255 / .14); border-color: rgb(255 255 255 / .3); color: #fff; backdrop-filter: blur(8px); }
+.doc-top .brand-mark { background: rgb(255 255 255 / .18); color: #fff; }
+.doc-top .btn { background: rgb(255 255 255 / .14); border-color: rgb(255 255 255 / .3); color: #fff; }
 .cover { position: relative; min-height: min(88vh, 860px); display: flex; align-items: flex-end; color: #fff; overflow: hidden; }
 .cover::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgb(0 0 0 / .22) 0%, transparent 30%, transparent 45%, rgb(0 0 0 / .45) 100%); pointer-events: none; }
 .cover .art { position: absolute; inset: 0; }
-.cover .art.grain::before { content: ""; position: absolute; inset: 0; opacity: .18; mix-blend-mode: overlay; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)'/%3E%3C/svg%3E"); }
-.cover .rings { position: absolute; right: -12vw; top: -18vw; width: 62vw; height: 62vw; border-radius: 50%; border: 1px solid rgb(255 255 255 / .18); box-shadow: 0 0 0 7vw rgb(255 255 255 / .04), 0 0 0 14vw rgb(255 255 255 / .03); pointer-events: none; }
 .cover .in { position: relative; z-index: 2; width: 100%; max-width: 1200px; margin: 0 auto; padding: 120px 24px 72px; animation: rise .9s cubic-bezier(.2,.8,.2,1) both; }
-.cover .for { display: inline-flex; gap: 8px; align-items: center; font-weight: 650; font-size: .95rem; padding: 7px 14px; border-radius: 99px; background: rgb(255 255 255 / .15); backdrop-filter: blur(8px); margin-bottom: 24px; }
+.cover .for { display: inline-flex; gap: 8px; align-items: center; font-weight: 650; font-size: .95rem; padding: 7px 14px; border-radius: 99px; background: rgb(255 255 255 / .15); margin-bottom: 24px; }
 .cover h1 { font-size: clamp(2.6rem, 7.4vw, 6rem); font-weight: 800; letter-spacing: -0.035em; line-height: .98; max-width: 16ch; margin: 0 0 24px; text-wrap: balance; }
 .cover p.sub { font-size: clamp(1.1rem, 2vw, 1.4rem); max-width: 36rem; opacity: .92; margin: 0 0 36px; text-wrap: pretty; }
 .cover .meta { display: flex; gap: 10px 28px; flex-wrap: wrap; font-size: .92rem; opacity: .9; }
 .cover .meta span { display: inline-flex; gap: 8px; align-items: center; }
-.cover .scroll { position: absolute; z-index: 2; left: 50%; bottom: 22px; translate: -50% 0; color: #fff; opacity: .7; animation: bob 2.4s ease-in-out infinite; }
+.cover .scroll { position: absolute; z-index: 2; left: 50%; bottom: 22px; translate: -50% 0; color: #fff; opacity: .7; }
 @keyframes rise { from { opacity: 0; transform: translateY(24px); } }
-@keyframes bob { 50% { transform: translateY(6px); } }
 
 .doc-body { max-width: 780px; margin: 0 auto; padding: 24px 24px 160px; }
 .doc-sec { padding: 72px 0 0; }

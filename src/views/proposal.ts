@@ -189,8 +189,7 @@ ${state.kind === "preview" ? html`<div class="demo-bar" style="position:relative
   ${state.kind === "accepted" ? html`<a class="btn small" href="/p/${p.token}/pdf">${icon.download} PDF</a>` : ""}
 </div></header>
 <section class="cover">
-  <div class="art${cover ? " img" : " grain"}" style="${artStyle(cover)}"></div>
-  ${cover ? "" : html`<div class="rings"></div>`}
+  <div class="art${cover ? " img" : ""}" style="${artStyle(cover)}"></div>
   <div class="in">
     ${forWho ? html`<div class="for">${icon.doc} Proposal for ${forWho}</div>` : ""}
     <h1>${t.title}</h1>
@@ -210,7 +209,7 @@ ${state.kind === "preview" ? html`<div class="demo-bar" style="position:relative
     : ""}
   ${questionsBlock(p.questions, state.kind === "open", n + 2)}
   ${open
-    ? html`<div class="accept-card"><div class="art grain"></div><h2>Ready to go ahead?</h2><p class="tot"><span data-t="dock">${h.main}</span> <span data-t="docksub">${h.sub}</span></p><button class="btn primary big" type="button" data-open-accept>${icon.sign} Accept proposal</button><br><button class="link" type="button" data-open-decline>Decline</button></div>`
+    ? html`<div class="accept-card"><div class="art"></div><h2>Ready to go ahead?</h2><p class="tot"><span data-t="dock">${h.main}</span> <span data-t="docksub">${h.sub}</span></p><button class="btn primary big" type="button" data-open-accept>${icon.sign} Accept proposal</button><br><button class="link" type="button" data-open-decline>Decline</button></div>`
     : decidedBlock(state, p.token)}
 </main>
 ${open

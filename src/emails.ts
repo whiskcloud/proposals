@@ -64,7 +64,7 @@ export type Alert = { kind: "viewed" | "question" | "accepted" | "declined"; who
 const alertHeading: Record<Alert["kind"], (who: string) => string> = {
   viewed: (who) => `${who} opened your proposal`,
   question: (who) => `${who} asked a question`,
-  accepted: (who) => `${who} accepted 🎉`,
+  accepted: (who) => `${who} accepted`,
   declined: (who) => `${who} declined`,
 };
 
