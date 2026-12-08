@@ -12,7 +12,7 @@ replaces Qwilr, PandaDoc or Proposify for most small businesses.
 
 Paste this into Claude Code, Codex, Cursor or any coding agent:
 
-> Read https://whisk.run/skill. Then clone https://github.com/Whisk-Hosting/proposals, deploy it to Whisk as a new app, and give me its address.
+> Read https://whisk.run/skill. Then clone https://github.com/whiskcloud/proposals, deploy it to Whisk as a new app, and give me its address.
 
 Your agent signs you up to Whisk if you're new, deploys the app, and gives you its address. It
 comes with sample data so every screen has something to show. The sample business, Fern & Field,
