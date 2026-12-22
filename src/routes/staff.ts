@@ -1,11 +1,15 @@
+//purity:shell
 import type { Context, Hono } from "hono";
 import { randomBytes } from "node:crypto";
+import { starterItems } from "../api-rules.js";
 import * as edit from "../editing.js";
 import { answerEmail, followUpEmail, proposalEmail, testEmail } from "../emails.js";
 import { isDemo } from "../demo.js";
 import { email, emit } from "../events.js";
-import { addDays, csv, dayIn, isEmail, isLocked, isPublicUrl, shownStatus, slugify, statusLabel, text, type Proposal } from "../model.js";
+import { addDays, dayIn, isEmail, slugify, text, type Proposal } from "../model.js";
+import { isAccepted } from "../proposal-view.js";
 import { view, webhook } from "../proposals.js";
+import { addsFromList, back, canFollowUp, changesShape, exportCsv, formFields, homeList, isPricing, isTemplate, lockedOrNot, moveDirection, needsSecret, newKind, removes, sendForm, settingsError, uploadRequest, type UploadBody } from "../staff-rules.js";
 import * as store from "../store.js";
 import { message } from "../views/parts.js";
 import { proposalPage } from "../views/proposal.js";
@@ -13,15 +17,13 @@ import * as views from "../views/staff.js";
 import { actor, baseUrl, clientLink, flash, idParam, img, notFound, posInt, render, who } from "../web.js";
 import { canAdmin, log, whiskApi } from "../whisk.js";
 
-const fields = async (c: Context): Promise<edit.Fields> => {
-  const body = await c.req.parseBody({ all: true });
-  return Object.fromEntries(
-    Object.entries(body).map(([k, v]) => [k, Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : typeof v === "string" ? v : ""]),
-  );
-};
+const fields = async (c: Context) => formFields(await c.req.parseBody({ all: true }));
 
 const isAutosave = (c: Context) => c.req.header("x-autosave") === "1";
-const saved = (c: Context, to: string) => (isAutosave(c) ? c.body(null, 204) : c.redirect(to, 303));
+const saved = (c: Context, to: string) => {
+  const autosave = isAutosave(c);
+  return autosave ? c.body(null, 204) : c.redirect(to, 303);
+};
 
 const owner = (c: Context) => {
   const id = who(c);
@@ -31,42 +33,43 @@ const ownerFields = (c: Context) => ((o) => ({ owner_email: o.email, owner_name:
 
 const today = () => dayIn(new Date());
 
-const editable = async (c: Context, id: number): Promise<Proposal | Response> => {
-  const p = await store.proposalById(id);
-  if (!p) return isAutosave(c) ? c.json({ error: { code: "NOT_FOUND", message: "That proposal no longer exists." } }, 404) : notFound(c, "proposal");
-  if (isLocked(p)) return isAutosave(c) ? c.json({ error: { code: "LOCKED", message: "This proposal has been decided and can't change." } }, 409) : c.redirect(`/proposals/${p.id}`, 303);
-  return p;
+type Editable = { ok: true; p: Proposal } | { ok: false; response: Response };
+
+const gone = (c: Context) => c.json({ error: { code: "NOT_FOUND", message: "That proposal no longer exists." } }, 404);
+const decided = (c: Context) => c.json({ error: { code: "LOCKED", message: "This proposal has been decided and can't change." } }, 409);
+
+const editable = async (c: Context, id: number): Promise<Editable> => {
+  const found = await store.proposalById(id);
+  const autosave = isAutosave(c);
+  if (!found) return { ok: false, response: await (autosave ? gone(c) : notFound(c, "proposal")) };
+  const { p, locked } = lockedOrNot(found);
+  if (locked) return { ok: false, response: autosave ? decided(c) : c.redirect(`/proposals/${p.id}`, 303) };
+  return { ok: true, p };
 };
 
-const back = (p: Pick<Proposal, "id">, ok?: string, anchor = "") => `/proposals/${p.id}${ok ? `?ok=${ok}` : ""}${anchor}`;
-
-type UploadBody = { filename?: unknown; content_type?: unknown; size?: unknown; upload_id?: unknown };
+const refuseUpload = (c: Context, code: string, message: string, status: 400 | 502) => c.json({ error: { code, message } }, status);
 
 const upload = async (c: Context, save: (uploadId: string) => Promise<unknown>) => {
-  if (isDemo()) return c.json({ error: { code: "DEMO", message: "Pictures can't be added in the demo." } }, 400);
-  const b = (await c.req.json().catch(() => ({}))) as UploadBody;
-  if (b.upload_id !== undefined) {
-    const uploadId = text(b.upload_id, 80);
-    if (!/^[A-Za-z0-9_-]{6,80}$/.test(uploadId)) return c.json({ error: { code: "UPLOAD_INVALID", message: "That upload id is not valid." } }, 400);
-    await save(uploadId);
-    return c.json({ ok: true });
-  }
-  const type = text(b.content_type, 100);
-  if (!/^image\//.test(type)) return c.json({ error: { code: "NOT_AN_IMAGE", message: "Choose a picture." } }, 400);
-  const size = Number(b.size);
-  if (!Number.isFinite(size) || size <= 0 || size > 25 * 1024 ** 2) return c.json({ error: { code: "TOO_LARGE", message: "The picture must be smaller than 25 MB." } }, 400);
-  try {
-    const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", {
-      filename: text(b.filename, 200) || "picture",
-      content_type: type,
-      max_bytes: Math.ceil(size),
-      visibility: "public",
-    });
-    return c.json({ id: up.id, url: up.url, fields: up.fields });
-  } catch (err) {
-    log.warn({ request_id: who(c).requestId, err: String(err) }, "upload not authorised");
-    return c.json({ error: { code: "UPLOAD_UNAVAILABLE", message: "Whisk could not start the upload. Try again in a minute." } }, 502);
-  }
+  const demo = isDemo();
+  if (demo) return refuseUpload(c, "DEMO", "Pictures can't be added in the demo.", 400);
+  const request = uploadRequest((await c.req.json().catch(() => ({}))) as UploadBody);
+  const answers = {
+    refuse: async (r: { code: string; message: string }) => refuseUpload(c, r.code, r.message, 400),
+    save: async (r: { uploadId: string }) => {
+      await save(r.uploadId);
+      return c.json({ ok: true });
+    },
+    sign: async (r: { filename: string; content_type: string; max_bytes: number }) => {
+      try {
+        const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", { filename: r.filename, content_type: r.content_type, max_bytes: r.max_bytes, visibility: "public" });
+        return c.json({ id: up.id, url: up.url, fields: up.fields });
+      } catch (err) {
+        log.warn({ request_id: who(c).requestId, err: String(err) }, "upload not authorised");
+        return refuseUpload(c, "UPLOAD_UNAVAILABLE", "Whisk could not start the upload. Try again in a minute.", 502);
+      }
+    },
+  };
+  return answers[request.kind](request as never);
 };
 
 export const staffRoutes = (app: Hono) => {
@@ -74,10 +77,9 @@ export const staffRoutes = (app: Hono) => {
   app.get("/", async (c) => {
     const now = new Date();
     const all = await store.proposals(false);
-    const show = views.filters.find((f) => f.key === c.req.query("show")) ?? views.filters[0];
-    const list = all.filter((p) => show.test(shownStatus(p, now)));
+    const { filter, list } = homeList(all, c.req.query("show"), now);
     const [s, feed] = await Promise.all([store.settings(), store.recentActivity(8)]);
-    return render(c, "Proposals", views.home({ list, all, filter: show.key, feed, currency: s.currency, now, flash: flash(c) }), { tab: "proposals" });
+    return render(c, "Proposals", views.home({ list, all, filter, feed, currency: s.currency, now, flash: flash(c) }), { tab: "proposals" });
   });
 
   const starter = async (id: number) => {
@@ -107,12 +109,13 @@ export const staffRoutes = (app: Hono) => {
   app.get("/proposals/:id", async (c) => {
     const p = await store.proposalById(idParam(c));
     if (!p) return notFound(c, "proposal");
+    const wasAccepted = isAccepted(p);
     const [sections, activity, questions, prices, accepted] = await Promise.all([
       store.sectionsFor(p.id),
       store.activity(p.id),
       store.questions(p.id),
       store.priceList(),
-      p.status === "accepted" ? store.acceptance(p.id) : Promise.resolve(undefined),
+      wasAccepted ? store.acceptance(p.id) : Promise.resolve(undefined),
     ]);
     return render(c, p.title, views.editor({ p, sections, activity, questions, prices, link: clientLink(p.token), now: new Date(), flash: flash(c), accepted, img }), {
       tab: p.is_template ? "templates" : "proposals",
@@ -120,66 +123,77 @@ export const staffRoutes = (app: Hono) => {
   });
 
   app.post("/proposals/:id", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
     const f = await fields(c);
-    await store.updateProposal(p.id, { ...edit.proposalFields(f, p), ...(edit.one(f, "cover") === "remove" ? { cover_upload_id: null } : {}) });
+    const dropCover = removes(f, "cover");
+    await store.updateProposal(p.id, { ...edit.proposalFields(f, p), ...(dropCover ? { cover_upload_id: null } : {}) });
     await store.refreshValue(p.id);
     return saved(c, back(p));
   });
 
   app.post("/proposals/:id/cover", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
     return upload(c, (uploadId) => store.updateProposal(p.id, { cover_upload_id: uploadId }));
   });
 
   app.post("/proposals/:id/sections", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
-    const kind = edit.one(await fields(c), "kind");
-    if (!edit.isNewKind(kind)) return c.redirect(back(p), 303);
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
+    const kind = newKind(edit.one(await fields(c), "kind"));
+    if (!kind) return c.redirect(back(p), 303);
     const sid = await store.addSection(p.id, edit.newSection(kind));
-    if (kind === "packages") await store.saveItems(sid, [{ ...edit.blankItem(true), name: "Essentials" }, { ...edit.blankItem(true), name: "Complete", recommended: true }]);
-    if (kind === "pricing") await store.saveItems(sid, [edit.blankItem(false)]);
+    const rows = starterItems(kind);
+    if (rows) await store.saveItems(sid, rows);
     await store.updateProposal(p.id, {});
     return c.redirect(back(p, undefined, `#s${sid}`), 303);
   });
 
-  const sectionAndProposal = async (c: Context) => {
+  type Found = { ok: true; s: NonNullable<Awaited<ReturnType<typeof store.sectionOf>>>; p: Proposal } | { ok: false; response: Response };
+
+  const sectionAndProposal = async (c: Context): Promise<Found> => {
     const s = await store.sectionOf(idParam(c));
-    if (!s) return isAutosave(c) ? c.json({ error: { code: "NOT_FOUND", message: "That section no longer exists." } }, 404) : notFound(c, "section");
-    const p = await editable(c, s.proposal_id);
-    return p instanceof Response ? p : { s, p };
+    const autosave = isAutosave(c);
+    if (!s) return { ok: false, response: await (autosave ? c.json({ error: { code: "NOT_FOUND", message: "That section no longer exists." } }, 404) : notFound(c, "section")) };
+    const found = await editable(c, s.proposal_id);
+    return found.ok ? { ok: true, s, p: found.p } : found;
+  };
+
+  const saveLines = async (proposalId: number, sectionId: number, f: edit.Fields) => {
+    const section = (await store.sectionsFor(proposalId)).find((x) => x.id === sectionId);
+    const wantsList = addsFromList(f);
+    const fromList = wantsList ? await store.priceItem(posInt(edit.one(f, "from_list"))) : undefined;
+    if (section) await store.saveItems(sectionId, edit.items(f, section, fromList));
   };
 
   app.post("/sections/:id", async (c) => {
     const found = await sectionAndProposal(c);
-    if (found instanceof Response) return found;
+    if (!found.ok) return found.response;
     const { s, p } = found;
     const f = await fields(c);
     await store.updateSection(s.id, edit.sectionFields(f, s));
-    if (s.kind === "pricing") {
-      const section = (await store.sectionsFor(p.id)).find((x) => x.id === s.id);
-      const fromList = edit.one(f, "add") === "list" ? await store.priceItem(posInt(edit.one(f, "from_list"))) : undefined;
-      if (section) await store.saveItems(s.id, edit.items(f, section, fromList));
-    }
+    const pricing = isPricing(s);
+    if (pricing) await saveLines(p.id, s.id, f);
     await store.refreshValue(p.id);
-    const structural = edit.one(f, "add") !== undefined || edit.one(f, "remove") !== undefined;
+    const structural = changesShape(f);
     return structural ? c.redirect(back(p, undefined, `#s${s.id}`), 303) : saved(c, back(p, undefined, `#s${s.id}`));
   });
 
   app.post("/sections/:id/move", async (c) => {
     const found = await sectionAndProposal(c);
-    if (found instanceof Response) return found;
-    const by = edit.one(await fields(c), "by") === "-1" ? -1 : 1;
+    if (!found.ok) return found.response;
+    const by = moveDirection(edit.one(await fields(c), "by"));
     await store.moveSection(found.p.id, found.s.id, by);
     return c.redirect(back(found.p, undefined, `#s${found.s.id}`), 303);
   });
 
   app.post("/sections/:id/delete", async (c) => {
     const found = await sectionAndProposal(c);
-    if (found instanceof Response) return found;
+    if (!found.ok) return found.response;
     await store.deleteSection(found.s.id);
     await store.refreshValue(found.p.id);
     return c.redirect(back(found.p), 303);
@@ -187,7 +201,7 @@ export const staffRoutes = (app: Hono) => {
 
   app.post("/sections/:id/image", async (c) => {
     const found = await sectionAndProposal(c);
-    if (found instanceof Response) return found;
+    if (!found.ok) return found.response;
     return upload(c, (uploadId) => store.updateSection(found.s.id, { image_upload_id: uploadId }));
   });
 
@@ -200,23 +214,23 @@ export const staffRoutes = (app: Hono) => {
   });
 
   app.get("/proposals/:id/send", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
-    if (p.is_template) return c.redirect(back(p), 303);
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
+    const template = isTemplate(p);
+    if (template) return c.redirect(back(p), 303);
     return render(c, "Send", views.sendPage(p, clientLink(p.token)));
   });
 
   app.post("/proposals/:id/send", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
-    if (p.is_template) return c.redirect(back(p), 303);
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
+    const template = isTemplate(p);
+    if (template) return c.redirect(back(p), 303);
     const f = await fields(c);
-    const name = text(edit.one(f, "client_name"), 120);
-    const to = text(edit.one(f, "client_email"), 254).toLowerCase();
-    const byEmail = edit.one(f, "how") !== "link";
-    const next = { ...p, client_name: name, client_email: to };
-    if (byEmail && !isEmail(to)) return render(c, "Send", views.sendPage(next, clientLink(p.token), "Enter the client's email address."), { status: 400 });
-    if (to && !isEmail(to)) return render(c, "Send", views.sendPage(next, clientLink(p.token), "That email address doesn't look right."), { status: 400 });
+    const { name, to, byEmail, next, error } = sendForm(f, p);
+    if (error) return render(c, "Send", views.sendPage(next, clientLink(p.token), error), { status: 400 });
     await store.updateProposal(p.id, { client_name: name, client_email: to });
     await store.markSent(p.id);
     const by = owner(c);
@@ -229,9 +243,11 @@ export const staffRoutes = (app: Hono) => {
   });
 
   app.post("/proposals/:id/follow-up", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
-    if (p.status !== "sent" || !isEmail(p.client_email)) return c.redirect(back(p), 303);
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
+    const sendable = canFollowUp(p);
+    if (!sendable) return c.redirect(back(p), 303);
     const by = owner(c);
     const note = text(edit.one(await fields(c), "note"), 2000);
     await email("follow_up", followUpEmail(await store.settings(), p, clientLink(p.token), note, by.email || p.owner_email));
@@ -241,16 +257,18 @@ export const staffRoutes = (app: Hono) => {
   });
 
   app.post("/proposals/:id/draft", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
     await store.backToDraft(p.id);
     await store.log(p.id, "draft", actor(who(c)));
     return c.redirect(back(p, "draft"), 303);
   });
 
   app.post("/proposals/:id/questions/:qid", async (c) => {
-    const p = await editable(c, idParam(c));
-    if (p instanceof Response) return p;
+    const found = await editable(c, idParam(c));
+    if (!found.ok) return found.response;
+    const { p } = found;
     const body = text(edit.one(await fields(c), "answer"), 2000);
     if (!body) return c.redirect(back(p, undefined, "#questions"), 303);
     const by = actor(who(c));
@@ -258,7 +276,8 @@ export const staffRoutes = (app: Hono) => {
     if (!q) return c.redirect(back(p, undefined, "#questions"), 303);
     await store.log(p.id, "answer", by, body);
     const to = q.asked_email || p.client_email;
-    if (isEmail(to)) await email("answer", answerEmail(await store.settings(), p, to, clientLink(p.token), { body: q.body, answer: body, by }));
+    const reachable = isEmail(to);
+    if (reachable) await email("answer", answerEmail(await store.settings(), p, to, clientLink(p.token), { body: q.body, answer: body, by }));
     return c.redirect(back(p, "answered", "#questions"), 303);
   });
 
@@ -267,7 +286,8 @@ export const staffRoutes = (app: Hono) => {
     if (!p) return notFound(c, "proposal");
     const id = await store.duplicate(p.id, p.is_template, owner(c), `${p.title} (copy)`);
     if (!id) return notFound(c, "proposal");
-    if (!p.is_template) await store.updateProposal(id, { expires_on: addDays(today(), (await store.settings()).valid_days) });
+    const template = isTemplate(p);
+    if (!template) await store.updateProposal(id, { expires_on: addDays(today(), (await store.settings()).valid_days) });
     await store.log(id, "created", actor(who(c)), `Copied from ${p.title}`);
     return c.redirect(`/proposals/${id}?ok=copied`, 303);
   });
@@ -307,7 +327,8 @@ export const staffRoutes = (app: Hono) => {
   });
 
   const adminOnly = async (c: Context, next: () => Promise<void>) => {
-    if (!canAdmin(who(c))) return render(c, "Not allowed", message("Settings are for owners and admins", ""), { status: 403 });
+    const admin = canAdmin(who(c));
+    if (!admin) return render(c, "Not allowed", message("Settings are for owners and admins", ""), { status: 403 });
     await next();
   };
   app.use("/settings", adminOnly);
@@ -329,11 +350,12 @@ export const staffRoutes = (app: Hono) => {
     const s = await store.settings();
     const f = await fields(c);
     const next = edit.settingsFields(f, s, isDemo());
-    if (next.email_from && !isEmail(next.email_from)) return settingsView(c, "The from address doesn't look like an email address.");
-    if (next.notify_email && !isEmail(next.notify_email)) return settingsView(c, "The alerts address doesn't look like an email address.");
-    if (next.webhook_url && !isPublicUrl(next.webhook_url)) return settingsView(c, "The webhook URL must start with https:// and name a public website.");
-    const secret = next.webhook_url && !s.webhook_secret ? { webhook_secret: `whsec_${randomBytes(24).toString("base64url")}` } : {};
-    await store.saveSettings({ ...next, ...secret, ...(edit.one(f, "logo") === "remove" ? { logo_upload_id: null } : {}) });
+    const error = settingsError(next);
+    if (error) return settingsView(c, error);
+    const missing = needsSecret(next, s);
+    const secret = missing ? { webhook_secret: `whsec_${randomBytes(24).toString("base64url")}` } : {};
+    const dropLogo = removes(f, "logo");
+    await store.saveSettings({ ...next, ...secret, ...(dropLogo ? { logo_upload_id: null } : {}) });
     return c.redirect("/settings?ok=saved", 303);
   });
 
@@ -361,17 +383,15 @@ export const staffRoutes = (app: Hono) => {
 
   app.post("/settings/email-test", async (c) => {
     const to = who(c).email ?? "";
-    if (isEmail(to)) await email("test", testEmail(await store.settings(), to));
+    const reachable = isEmail(to);
+    if (reachable) await email("test", testEmail(await store.settings(), to));
     return c.redirect("/settings?ok=test", 303);
   });
 
   app.get("/export.csv", async (c) => {
     const now = new Date();
     const ps = await store.proposals(false);
-    const body = csv(
-      ["id", "title", "client", "company", "email", "status", "value", "currency", "sent", "first_opened", "views", "decided", "valid_until", "link"],
-      ps.map((p) => [p.id, p.title, p.client_name, p.client_company, p.client_email, statusLabel[shownStatus(p, now)], (p.value_cents / 100).toFixed(2), p.currency, p.sent_at ?? "", p.first_viewed_at ?? "", p.view_count, p.decided_at ?? "", p.expires_on ?? "", clientLink(p.token)]),
-    );
+    const body = exportCsv(ps, now, clientLink);
     return c.body(body, 200, { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${slugify("proposals " + today())}.csv"` });
   });
 };

@@ -1,7 +1,11 @@
+//purity:shell
 import { createHash, randomBytes } from "node:crypto";
 import { sql } from "./db.js";
 import type { Frozen, Proposal } from "./model.js";
-import { defaultSelections, quote, type Item, type Recurring, type Section, type TaxMode } from "./pricing.js";
+import type { Recurring, Section, TaxMode } from "./pricing.js";
+import { assembleSections, isToken, itemWrites, movedOrder, yearlyValue, type ItemInput, type ItemRow, type SectionRow } from "./store-rules.js";
+
+export type { ItemInput } from "./store-rules.js";
 
 export type Settings = {
   business_name: string;
@@ -41,7 +45,7 @@ export const settings = async (): Promise<Settings> => {
 
 export const saveSettings = (s: Partial<Settings>) => {
   const cols = Object.keys(s) as (keyof Settings)[];
-  return cols.length === 0 ? Promise.resolve() : sql`update settings set ${sql(s, cols)}, updated_at = now() where id = 1`;
+  return cols.length ? sql`update settings set ${sql(s, cols)}, updated_at = now() where id = 1` : Promise.resolve();
 };
 
 const cols = sql`id, token, is_template, title, subtitle, client_name, client_company, client_email, cover_upload_id, currency, tax_mode,
@@ -53,24 +57,20 @@ export const proposals = (templates: boolean) =>
 
 export const proposalById = async (id: number): Promise<Proposal | undefined> => (await sql<Proposal[]>`select ${cols} from proposals where id = ${id}`)[0];
 
-export const proposalByToken = async (token: string): Promise<Proposal | undefined> =>
-  /^[A-Za-z0-9_-]{20,64}$/.test(token) ? (await sql<Proposal[]>`select ${cols} from proposals where token = ${token} and not is_template`)[0] : undefined;
+export const proposalByToken = async (token: string): Promise<Proposal | undefined> => {
+  const wellFormed = isToken(token);
+  return wellFormed ? (await sql<Proposal[]>`select ${cols} from proposals where token = ${token} and not is_template`)[0] : undefined;
+};
 
 const itemCols = sql`i.id, i.section_id, i.position, i.name, i.description, i.unit_price::float8 as unit_price, i.quantity, i.unit, i.mode,
   i.selected, i.recommended, i.qty_editable, i.qty_min, i.qty_max, i.recurring`;
-
-type SectionRow = Omit<Section, "items"> & { position: number };
-type ItemRow = Item & { section_id: number; position: number };
 
 export const sectionsFor = async (proposalId: number): Promise<Section[]> => {
   const [secs, items] = await Promise.all([
     sql<SectionRow[]>`select id, position, kind, heading, body, image_upload_id, pick_one from sections where proposal_id = ${proposalId} order by position, id`,
     sql<ItemRow[]>`select ${itemCols} from items i join sections s on s.id = i.section_id where s.proposal_id = ${proposalId} order by i.position, i.id`,
   ]);
-  return secs.map(({ position: _, ...s }) => ({
-    ...s,
-    items: items.filter((i) => i.section_id === s.id).map(({ section_id: _s, position: _p, ...i }) => i),
-  }));
+  return assembleSections(secs, items);
 };
 
 export const newToken = () => randomBytes(18).toString("base64url");
@@ -84,15 +84,14 @@ export const createProposal = async (f: ProposalFields & { is_template?: boolean
 
 export const updateProposal = (id: number, f: Partial<ProposalFields & { cover_upload_id: string | null }>) => {
   const keys = Object.keys(f) as (keyof typeof f)[];
-  return keys.length === 0 ? Promise.resolve() : sql`update proposals set ${sql(f, keys)}, updated_at = now() where id = ${id}`;
+  return keys.length ? sql`update proposals set ${sql(f, keys)}, updated_at = now() where id = ${id}` : Promise.resolve();
 };
 
 export const refreshValue = async (id: number) => {
   const p = await proposalById(id);
   if (!p) return;
   const secs = await sectionsFor(id);
-  const q = quote(secs, defaultSelections(secs), p);
-  await sql`update proposals set value_cents = ${q.once.total + q.month.total * 12}, updated_at = now() where id = ${id}`;
+  await sql`update proposals set value_cents = ${yearlyValue(secs, p)}, updated_at = now() where id = ${id}`;
 };
 
 export const deleteProposal = (id: number) => sql`delete from proposals where id = ${id}`;
@@ -130,7 +129,7 @@ export const addSection = async (proposalId: number, s: Pick<Section, "kind" | "
 
 export const updateSection = (id: number, s: Partial<Pick<Section, "heading" | "body" | "pick_one" | "image_upload_id">>) => {
   const keys = Object.keys(s) as (keyof typeof s)[];
-  return keys.length === 0 ? Promise.resolve() : sql`update sections set ${sql(s, keys)} where id = ${id}`;
+  return keys.length ? sql`update sections set ${sql(s, keys)} where id = ${id}` : Promise.resolve();
 };
 
 export const deleteSection = (id: number) => sql`delete from sections where id = ${id}`;
@@ -138,24 +137,16 @@ export const deleteSection = (id: number) => sql`delete from sections where id =
 export const moveSection = (proposalId: number, id: number, by: -1 | 1) =>
   sql.begin(async (tx) => {
     const ids = (await tx<{ id: number }[]>`select id from sections where proposal_id = ${proposalId} order by position, id for update`).map((r) => r.id);
-    const i = ids.indexOf(id);
-    const j = i + by;
-    if (i < 0 || j < 0 || j >= ids.length) return;
-    const order = ids.map((x, k) => (k === i ? ids[j] : k === j ? ids[i] : x));
-    for (const [pos, sid] of order.entries()) await tx`update sections set position = ${pos} where id = ${sid}`;
+    for (const [pos, sid] of movedOrder(ids, id, by).entries()) await tx`update sections set position = ${pos} where id = ${sid}`;
   });
-
-export type ItemInput = Omit<Item, "id"> & { id: number | null };
 
 export const saveItems = (sectionId: number, items: readonly ItemInput[]) =>
   sql.begin(async (tx) => {
-    const existing = new Set((await tx<{ id: number }[]>`select id from items where section_id = ${sectionId}`).map((r) => r.id));
-    const keep = items.flatMap((i) => (i.id !== null && existing.has(i.id) ? [i.id] : []));
+    const existing = (await tx<{ id: number }[]>`select id from items where section_id = ${sectionId}`).map((r) => r.id);
+    const { keep, writes } = itemWrites(items, existing);
     await tx`delete from items where section_id = ${sectionId} and not (id = any(${keep}::int[]))`;
-    for (const [position, { id, ...i }] of items.entries()) {
-      const row = { ...i, position };
-      if (id !== null && existing.has(id)) await tx`update items set ${tx(row)} where id = ${id} and section_id = ${sectionId}`;
-      else await tx`insert into items ${tx({ ...row, section_id: sectionId })}`;
+    for (const { update, row } of writes) {
+      await (update === null ? tx`insert into items ${tx({ ...row, section_id: sectionId })}` : tx`update items set ${tx(row)} where id = ${update} and section_id = ${sectionId}`);
     }
   });
 
@@ -176,7 +167,7 @@ export const markFollowedUp = (id: number) => sql`update proposals set followed_
 export const accept = (id: number, frozen: Frozen, fingerprint: string): Promise<boolean> =>
   sql.begin(async (tx) => {
     const done = await tx`update proposals set status = 'accepted', decided_at = now(), updated_at = now() where id = ${id} and status = 'sent' returning id`;
-    if (done.length === 0) return false;
+    if (!done.length) return false;
     await tx`insert into acceptances (proposal_id, frozen, fingerprint) values (${id}, ${tx.json(frozen as never)}, ${fingerprint})`;
     return true;
   });

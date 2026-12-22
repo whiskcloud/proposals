@@ -1,47 +1,52 @@
+//purity:shell
+import { holder } from "./holder.js";
 import { post, postForm, problem } from "./post.js";
+import { asButton, autosaved, hidesRange, progressText, refused, savedText, staysNative, textEntries, type Autosave } from "./staff-rules.js";
 
 const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => [...root.querySelectorAll<T>(sel)];
 const demo = document.body.hasAttribute("data-demo");
 
-const fieldsOf = (f: HTMLFormElement, submitter?: HTMLElement | null) =>
-  new URLSearchParams([...new FormData(f, submitter instanceof HTMLButtonElement ? submitter : undefined).entries()].flatMap(([k, v]) => (typeof v === "string" ? [[k, v] as [string, string]] : [])));
+const fieldsOf = (f: HTMLFormElement, submitter?: HTMLElement | null) => new URLSearchParams(textEntries(new FormData(f, asButton(submitter)).entries()));
 
 const flashSaved = (f: HTMLFormElement, ok: boolean, text?: string) =>
   $$(".saved", f).forEach((el) => {
     el.classList.toggle("err", !ok);
-    el.lastChild!.textContent = ok ? " Saved" : ` ${text ?? "Not saved"}`;
+    el.lastChild!.replaceWith(savedText(ok, text));
     el.classList.add("on");
     if (ok) setTimeout(() => el.classList.remove("on"), 1800);
   });
 
 $$<HTMLFormElement>("form[data-autosave]").forEach((f) => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let pending = false;
+  const state = holder<Autosave, Partial<Autosave>>({ timer: undefined, pending: false }, autosaved);
   const save = async () => {
-    timer = undefined;
-    pending = false;
+    state.send({ timer: undefined, pending: false });
     const res = await postForm(f.action, fieldsOf(f), { "x-autosave": "1" }).catch(() => null);
     if (res?.ok) return flashSaved(f, true);
     const body = res ? ((await res.json().catch(() => ({}))) as { error?: { message?: string } }) : {};
     flashSaved(f, false, body.error?.message ?? "No connection");
   };
   const soon = () => {
-    pending = true;
-    clearTimeout(timer);
-    timer = setTimeout(save, 700);
+    clearTimeout(state.read().timer);
+    state.send({ pending: true, timer: setTimeout(save, 700) });
   };
   f.addEventListener("input", soon);
   f.addEventListener("change", soon);
-  f.addEventListener("submit", () => (clearTimeout(timer), (pending = false)));
+  f.addEventListener("submit", () => {
+    clearTimeout(state.read().timer);
+    state.send({ pending: false });
+  });
   addEventListener("pagehide", () => {
+    const { pending } = state.read();
     if (pending) navigator.sendBeacon?.(f.action, new Blob([fieldsOf(f).toString()], { type: "application/x-www-form-urlencoded" }));
   });
 });
 
 document.addEventListener("submit", async (e) => {
   const f = e.target as HTMLFormElement;
-  if (f.dataset.confirm && !confirm(f.dataset.confirm)) return e.preventDefault();
-  if (!demo || f.method.toLowerCase() !== "post") return;
+  const declined = f.dataset.confirm ? !confirm(f.dataset.confirm) : false;
+  if (declined) return e.preventDefault();
+  const native = staysNative(demo, f.method);
+  if (native) return;
   e.preventDefault();
   const res = await postForm(f.action, fieldsOf(f, e.submitter)).catch(() => null);
   if (!res) return alert("No connection. Try again.");
@@ -53,7 +58,7 @@ document.addEventListener("submit", async (e) => {
 $$<HTMLLabelElement>("[data-upload]").forEach((label) => {
   const input = label.querySelector<HTMLInputElement>("input[type=file]")!;
   const status = label.parentElement?.querySelector<HTMLElement>("[data-upload-status]");
-  const say = (t: string) => status && (status.textContent = t);
+  const say = (t: string) => status?.replaceChildren(t);
   const url = label.dataset.upload!;
   input.addEventListener("change", async () => {
     const file = input.files?.[0];
@@ -67,15 +72,16 @@ $$<HTMLLabelElement>("[data-upload]").forEach((label) => {
     form.append("file", file);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", up.url);
-    xhr.upload.onprogress = (e) => e.lengthComputable && say(`Uploading… ${Math.round((e.loaded / e.total) * 100)}%`);
-    xhr.onerror = () => say("The upload failed. Try again.");
-    xhr.onload = async () => {
-      if (xhr.status >= 300) return say(`Storage refused the file (${xhr.status}).`);
+    xhr.upload.addEventListener("progress", (e) => e.lengthComputable && say(progressText(e.loaded, e.total)));
+    xhr.addEventListener("error", () => say("The upload failed. Try again."));
+    xhr.addEventListener("load", async () => {
+      const rejected = refused(xhr.status);
+      if (rejected) return say(`Storage refused the file (${xhr.status}).`);
       say("Saving…");
       const saved = await post(url, { upload_id: up.id }).catch(() => null);
       if (saved?.ok) location.reload();
       else say(saved ? problem(saved) : "Uploaded, but not saved. Try again.");
-    };
+    });
     xhr.send(form);
   });
 });
@@ -92,23 +98,25 @@ document.addEventListener("click", async (e) => {
 
 document.addEventListener("submit", (e) => {
   const f = e.target as HTMLFormElement;
-  if (!f.hasAttribute("data-busy")) return;
+  const busy = f.hasAttribute("data-busy");
+  if (!busy) return;
   const b = f.querySelector<HTMLButtonElement>("button[type=submit]");
   if (!b) return;
   b.setAttribute("aria-busy", "true");
-  setTimeout(() => (b.disabled = true), 0);
+  setTimeout(() => b.toggleAttribute("disabled", true), 0);
 });
 
 $$<HTMLSelectElement>("select[name=qtymode]").forEach((s) =>
   s.addEventListener("change", () => {
     const range = s.closest(".item-ed")?.querySelector<HTMLElement>("[data-qty-range]");
-    if (range) range.hidden = s.value !== "client";
+    const hidden = hidesRange(s.value);
+    range?.toggleAttribute("hidden", hidden);
   }),
 );
 
 const grow = (t: HTMLTextAreaElement) => {
-  t.style.height = "auto";
-  t.style.height = `${t.scrollHeight + 2}px`;
+  t.style.setProperty("height", "auto");
+  t.style.setProperty("height", `${t.scrollHeight + 2}px`);
 };
 $$<HTMLTextAreaElement>("textarea[data-grow], .item-ed textarea").forEach((t) => {
   grow(t);

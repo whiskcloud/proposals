@@ -1,3 +1,4 @@
+//purity:shell
 import { isDemo, resetDemo } from "./demo.js";
 import { deliverWebhookNow, sendEmailNow } from "./events.js";
 import * as store from "./store.js";
@@ -34,4 +35,5 @@ export const deliverWebhook = inngest.createFunction(
 const resetStep = "reset";
 const demoReset = inngest.createFunction({ id: "demo-reset", triggers: [{ cron: "0 3 * * *" }] }, async ({ step }) => step.run(resetStep, resetDemo));
 
-export const functions = isDemo() ? [sendEmail, deliverWebhook, demoReset] : [sendEmail, deliverWebhook];
+const demo = isDemo();
+export const functions = demo ? [sendEmail, deliverWebhook, demoReset] : [sendEmail, deliverWebhook];

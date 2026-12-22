@@ -1,9 +1,8 @@
 import { html, raw } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
-import { isDemo } from "../demo.js";
 import { isColour } from "../model.js";
 import type { Settings } from "../store.js";
-import { canAdmin, isStaff, type Identity } from "../whisk.js";
+import { canAdmin, isStaff, type Identity } from "../identity.js";
 import { icon } from "./icons.js";
 
 export type Html = HtmlEscapedString | Promise<HtmlEscapedString>;
@@ -32,20 +31,20 @@ const current = (on: boolean) => (on ? raw(' aria-current="page"') : "");
 
 export const brandMark = (s: Pick<Settings, "business_name">) => html`<span class="brand-mark">${s.business_name.trim().charAt(0).toUpperCase() || "P"}</span>`;
 
-const demoBar = (id: Identity) =>
-  isDemo() && id.userId === "demo-guest"
+const demoBar = (id: Identity, demo: boolean) =>
+  demo && id.userId === "demo-guest"
     ? html`<div class="demo-bar"><div class="wrap"><span>Demo · resets every night</span><form class="inline" method="post" action="/demo/leave"><button class="link" type="submit">Leave</button></form></div></div>`
     : "";
 
-export const layout = ({ s, id, title, tab, body, unanswered }: { s: Settings; id: Identity; title: string; tab?: Tab; body: Html; unanswered: number }) => {
+export const layout = ({ s, id, title, tab, body, unanswered, demo }: { s: Settings; id: Identity; title: string; tab?: Tab; body: Html; unanswered: number; demo: boolean }) => {
   const accent = accentOf(s);
   return html`<!doctype html>
 <html lang="en-US">
 <head>${head(title === s.business_name ? title : `${title} · ${s.business_name}`, accent)}
 <script src="/assets/staff.js?v=${raw(ASSET_VERSION)}" defer></script>
 </head>
-<body${isDemo() ? raw(" data-demo") : ""}>
-${demoBar(id)}
+<body${demo ? raw(" data-demo") : ""}>
+${demoBar(id, demo)}
 <header class="site-header">
   <div class="wrap">
     <a class="brand" href="/">${brandMark(s)}<span>${s.business_name}</span></a>

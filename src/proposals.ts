@@ -1,44 +1,23 @@
+//purity:shell
 import { alertEmail, type Alert } from "./emails.js";
 import { email, emit } from "./events.js";
-import { isExpired, type Proposal, type ProposalDoc } from "./model.js";
-import { defaultSelections, quote, type Quote, type Selections } from "./pricing.js";
+import type { Proposal, ProposalDoc } from "./model.js";
+import { acceptedView, currentView, docOf, isAccepted, type View } from "./proposal-view.js";
 import * as store from "./store.js";
 import { baseUrl, clientLink } from "./web.js";
-import type { DocState } from "./views/proposal.js";
 
 export const liveDoc = async (p: Proposal, s?: store.Settings): Promise<ProposalDoc> => {
   const settings = s ?? (await store.settings());
-  return {
-    brand: { business_name: settings.business_name, accent: settings.accent, logo_upload_id: settings.logo_upload_id },
-    proposal: {
-      id: p.id, title: p.title, subtitle: p.subtitle, client_name: p.client_name, client_company: p.client_company, cover_upload_id: p.cover_upload_id,
-      expires_on: p.expires_on, currency: p.currency, tax_mode: p.tax_mode, gst_rate_bp: p.gst_rate_bp, discount_bp: p.discount_bp,
-      deposit_bp: p.deposit_bp, owner_name: p.owner_name, owner_email: p.owner_email,
-    },
-    sections: await store.sectionsFor(p.id),
-  };
+  return docOf(p, settings, await store.sectionsFor(p.id));
 };
 
-export type View = { doc: ProposalDoc; state: DocState; selections: Selections; quote: Quote };
+export type { View } from "./proposal-view.js";
 
 export const view = async (p: Proposal, now: Date, preview = false): Promise<View> => {
-  if (p.status === "accepted") {
-    const a = await store.acceptance(p.id);
-    if (a) return { doc: a.frozen.doc, state: { kind: "accepted", frozen: a.frozen, fingerprint: a.fingerprint }, selections: a.frozen.selections, quote: a.frozen.quote };
-  }
-  const doc = await liveDoc(p);
-  const selections = defaultSelections(doc.sections);
-  const q = quote(doc.sections, selections, doc.proposal);
-  const state: DocState = preview
-    ? { kind: "preview" }
-    : p.status === "declined"
-      ? { kind: "declined", reason: p.decline_reason, at: p.decided_at }
-      : p.status === "draft"
-        ? { kind: "draft" }
-        : isExpired(p, now)
-          ? { kind: "expired" }
-          : { kind: "open" };
-  return { doc, state, selections, quote: q };
+  const accepted = isAccepted(p);
+  const a = accepted ? await store.acceptance(p.id) : undefined;
+  if (a) return acceptedView(a);
+  return currentView(p, await liveDoc(p), now, preview);
 };
 
 export const editLink = (p: Pick<Proposal, "id">) => `${baseUrl()}/proposals/${p.id}`;

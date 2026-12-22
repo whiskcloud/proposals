@@ -150,6 +150,8 @@ front-end framework. Pages render on the server; two small scripts add live tota
 src/pricing.ts       pure: selections, lines, discount, tax, deposit, totals (shared with the page)
 src/model.ts         pure: status, follow-ups, the frozen copy, signatures, form values
 src/editing.ts       pure: reading the editor's forms into rows
+src/*-rules.ts       pure: the decisions the routes, API and store act on
+                     (a file starting //purity:shell does I/O; the rest only compute)
 src/store.ts         one small query per function
 src/proposals.ts     what the page shows, alerts and webhook bodies
 src/events.ts        email and webhooks, recorded first and sent through the Whisk queue

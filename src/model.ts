@@ -120,7 +120,7 @@ export const canonical = (v: unknown): string => {
   if (v instanceof Date) return JSON.stringify(v.toISOString());
   if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
   const o = v as Record<string, unknown>;
-  return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
+  return `{${Object.keys(o).filter((k) => o[k] !== undefined).toSorted().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(",")}}`;
 };
 
 export const fingerprint = (f: Frozen) => createHash("sha256").update(canonical(f)).digest("hex");

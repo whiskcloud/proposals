@@ -1,4 +1,6 @@
+//purity:shell
 import { randomUUID } from "node:crypto";
+import { failureText, fromHeader, pending, refusalText, webhookId } from "./delivery.js";
 import { isDemo } from "./demo.js";
 import type { Mail } from "./emails.js";
 import { webhookSignature, type WebhookEvent } from "./model.js";
@@ -8,7 +10,8 @@ import { enqueue, isPreview, log, queueAvailable, whiskApi } from "./whisk.js";
 
 const dispatch = async (name: string, data: Record<string, unknown>, dedupe: string, run: () => Promise<void>) => {
   const inline = () => void run().catch((err) => log.warn({ err: String(err), name }, "background work failed"));
-  if (!queueAvailable() || isPreview()) return inline();
+  const runNow = !queueAvailable() || isPreview();
+  if (runNow) return inline();
   try {
     await enqueue(name, data, dedupe);
   } catch (err) {
@@ -17,14 +20,13 @@ const dispatch = async (name: string, data: Record<string, unknown>, dedupe: str
   }
 };
 
-const fromHeader = (s: store.Settings) => (s.email_from ? `"${s.business_name.replace(/["\\\r\n]/g, "")}" <${s.email_from}>` : undefined);
-
 export const email = async (kind: string, m: Mail) => {
   try {
     if (!m.to) return;
     const id = await store.queueEmail({ kind, ...m });
     const s = await store.settings();
-    if (isDemo()) return void (await store.markEmail(id, "demo"));
+    const demo = isDemo();
+    if (demo) return void (await store.markEmail(id, "demo"));
     if (!s.email_on) return void (await store.markEmail(id, "skipped", "Email is off."));
     await dispatch("email.send", { email_id: id }, `email-${id}`, () => sendEmailNow(id));
   } catch (err) {
@@ -33,8 +35,8 @@ export const email = async (kind: string, m: Mail) => {
 };
 
 export const sendEmailNow = async (id: number, last = true) => {
-  const e = await store.emailById(id);
-  if (!e || e.status !== "pending") return;
+  const e = pending(await store.emailById(id));
+  if (!e) return;
   try {
     const s = await store.settings();
     await whiskApi("/email/send", { to: e.to_email, subject: e.subject, html: e.html, text: e.text, from: fromHeader(s), reply_to: e.reply_to || undefined });
@@ -50,36 +52,38 @@ export const emit = async (event: WebhookEvent | "ping", data: Record<string, un
     const s = await store.settings();
     if (!s.webhook_url) return;
     const payload = { id: `evt_${randomUUID()}`, type: event, created_at: new Date().toISOString(), data };
-    const id = await store.recordDelivery(event, s.webhook_url, payload, isDemo() ? "demo" : "pending");
-    if (isDemo()) return;
+    const demo = isDemo();
+    const id = await store.recordDelivery(event, s.webhook_url, payload, demo ? "demo" : "pending");
+    if (demo) return;
     await dispatch("webhook.deliver", { delivery_id: id }, `delivery-${id}`, () => deliverWebhookNow(id));
   } catch (err) {
     log.error({ err: String(err), event }, "could not queue a webhook");
   }
 };
 
-export const deliverWebhookNow = async (id: number) => {
-  const d = await store.deliveryById(id);
-  if (!d || d.status !== "pending") return;
-  const { webhook_secret } = await store.settings();
+const attempt = async (d: store.Delivery, secret: string) => {
   const body = JSON.stringify(d.payload);
   const t = Math.floor(Date.now() / 1000);
-  let status: number | null = null;
-  let error = "";
   try {
     const headers = {
       "content-type": "application/json",
       "user-agent": "proposals-webhooks/1",
-      "webhook-id": String((d.payload as { id?: string }).id ?? id),
+      "webhook-id": webhookId(d.payload, d.id),
       "webhook-event": d.event,
-      "webhook-signature": webhookSignature(webhook_secret, t, body),
+      "webhook-signature": webhookSignature(secret, t, body),
     };
     const res = await postJson(d.url, headers, body, 10_000);
-    status = res.status;
-    if (!res.ok) error = `The receiver answered ${res.status}.`;
+    return { status: res.status, error: refusalText(res) };
   } catch (err) {
-    error = (err as Error).name === "TimeoutError" ? "No answer within 10 seconds." : `Could not connect: ${(err as Error).message}`;
+    return { status: null, error: failureText(err as Error) };
   }
+};
+
+export const deliverWebhookNow = async (id: number) => {
+  const d = pending(await store.deliveryById(id));
+  if (!d) return;
+  const { webhook_secret } = await store.settings();
+  const { status, error } = await attempt(d, webhook_secret);
   await store.deliveryAttempt(id, status, error);
   if (error) throw new Error(error);
 };

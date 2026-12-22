@@ -1,3 +1,4 @@
+//purity:shell
 import { build } from "esbuild";
 import { copyFile, mkdir, rm } from "node:fs/promises";
 
@@ -46,4 +47,4 @@ const fonts = [
   ["@expo-google-fonts/figtree/800ExtraBold/Figtree_800ExtraBold.ttf", "Figtree-800.ttf"],
   ["@expo-google-fonts/caveat/600SemiBold/Caveat_600SemiBold.ttf", "Caveat-600.ttf"],
 ];
-await Promise.all(fonts.map(([from, to]) => copyFile(`node_modules/${from}`, `dist/fonts/${to ?? from.split("/").pop()}`)));
+await Promise.all(fonts.map(([from, to]) => copyFile(`node_modules/${from}`, `dist/fonts/${to ?? from.split("/").at(-1)}`)));
