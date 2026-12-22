@@ -1,8 +1,25 @@
-import { blankItem, items, type Fields, type NewKind } from "./editing.js";
-import { isEmail, isLocked, type Proposal, type Shown } from "./model.js";
-import type { Section } from "./pricing.js";
-import { asBody, type Body, type Checked, type Problem } from "./requests.js";
-import type { Question } from "./store.js";
+import { blankItem, items, newSection, priceFields, type Fields, type NewKind } from "./editing.js";
+import { isEmail, isLocked, shownStatus, type Frozen, type Proposal, type Shown } from "./model.js";
+import { defaultSelections, quote, type Section } from "./pricing.js";
+import {
+  acceptanceJson,
+  asBody,
+  newSectionKind,
+  pageOf,
+  priceItemBody,
+  proposalJson,
+  quoteJson,
+  sectionBody,
+  sectionJson,
+  statusFilter,
+  type Body,
+  type Checked,
+  type Page,
+  type Problem,
+  type SectionChange,
+  type Send,
+} from "./requests.js";
+import type { PriceItem, Question } from "./store.js";
 import type { ItemInput } from "./store-rules.js";
 import { posInt } from "./values.js";
 
@@ -110,3 +127,115 @@ export const byLatestDecision = (proposals: readonly Proposal[]) =>
     .toSorted((a, b) => new Date(b.decided_at ?? 0).getTime() - new Date(a.decided_at ?? 0).getTime());
 
 export const questionJson = (q: Question) => ({ id: q.id, asked_by: q.asked_by, asked_email: q.asked_email, body: q.body, answer: q.answer || null, answered_by: q.answered_by || null, asked_at: q.asked_at, answered_at: q.answered_at });
+
+export type Refusal = { problem: Problem; status: 400 | 404 | 409 | 422 };
+export type Asked<T> = { refused: Refusal; value?: never } | { refused?: never; value: T };
+
+const refuse = (problem: Problem, status: Refusal["status"]): { refused: Refusal } => ({ refused: { problem, status } });
+
+export const existing = (p: Proposal | undefined, k: Kind): Asked<Proposal> => (p ? { value: p } : refuse(notFoundProblem(k), 404));
+
+const passing = (found: Asked<Proposal>, check: (p: Proposal) => Problem | undefined): Asked<Proposal> => {
+  if (found.refused) return found;
+  const problem = check(found.value);
+  return problem ? refuse(problem, 409) : found;
+};
+
+export const unlocked = (p: Proposal | undefined, k: Kind) => passing(existing(p, k), lockedProblem);
+export const withdrawable = (p: Proposal | undefined, k: Kind) => passing(unlocked(p, k), withdrawProblem);
+export const followable = (p: Proposal | undefined, k: Kind) => passing(existing(p, k), followUpProblem);
+
+export const requested = <T>(text: string, check: (b: Body) => Checked<T>): Asked<{ b: Body; value: T }> => {
+  const parsed = parseBody(text);
+  if (!parsed.ok) return refuse(parsed.problem, 400);
+  const checked = check(parsed.value);
+  return checked.ok ? { value: { b: parsed.value, value: checked.value } } : refuse(checked.problem, 422);
+};
+
+export const listQuery = (k: Kind, q: { limit?: string; offset?: string; status?: string }): Asked<{ page: Page; status: Shown | undefined }> => {
+  const page = pageOf(q.limit, q.offset);
+  if (!page.ok) return refuse(page.problem, 400);
+  const status = statusFilter(k.template ? undefined : q.status);
+  return status.ok ? { value: { page: page.value, status: status.value } } : refuse(status.problem, 400);
+};
+
+export const listed = (all: readonly Proposal[], status: Shown | undefined, now: Date) => all.filter((p) => !status || shownStatus(p, now) === status);
+
+type Accepted = { frozen: Frozen; fingerprint: string; created_at: Date };
+
+export const detailJson = (p: Proposal, summary: ReturnType<typeof proposalJson>, sections: Section[], questions: readonly Question[], accepted: Accepted | undefined, link: string) => ({
+  ...summary,
+  sections: sections.map(sectionJson),
+  totals: quoteJson(accepted?.frozen.quote ?? quote(sections, defaultSelections(sections), p)),
+  questions: questions.map(questionJson),
+  acceptance: accepted ? acceptanceJson(p.id, accepted, `${link}/pdf`) : null,
+});
+
+export const acceptanceRows = (rows: readonly { id: number; accepted: Accepted | undefined; link: string }[]) =>
+  rows.flatMap((r) => (r.accepted ? [acceptanceJson(r.id, r.accepted, `${r.link}/pdf`)] : []));
+
+export const copyTitle = (title: string, p: Pick<Proposal, "title">) => title || `${p.title} (copy)`;
+
+export const sendPlan = (v: Send, p: Proposal, by: { email: string }) => {
+  const next = { ...p, client_name: v.client_name ?? p.client_name, client_email: v.client_email ?? p.client_email };
+  const byEmail = v.how === "email";
+  return {
+    next,
+    fields: { client_name: next.client_name, client_email: next.client_email },
+    byEmail,
+    detail: byEmail ? `Emailed to ${next.client_email}` : "Link copied",
+    note: v.note,
+    replyTo: replyTo(by, p),
+  };
+};
+
+export const replyTo = (by: { email: string }, p: Pick<Proposal, "owner_email">) => by.email || p.owner_email;
+
+export const answerTo = (q: Pick<Question, "asked_email">, p: Pick<Proposal, "client_email">) => {
+  const to = q.asked_email || p.client_email;
+  return isEmail(to) ? to : undefined;
+};
+
+export const answeredJson = (q: Question) => ({ id: q.id, body: q.body, answer: q.answer, answered_by: q.answered_by, answered_at: q.answered_at });
+
+export const sectionById = (sections: readonly Section[], id: number) => sections.find((x) => x.id === id);
+
+type SectionRef = { id: number; proposal_id: number };
+
+export const editableSection = (s: SectionRef | undefined, p: Proposal | undefined): Asked<{ s: SectionRef; p: Proposal }> => {
+  if (!s || !p) return refuse(sectionNotFound, 404);
+  const locked = lockedProblem(p);
+  return locked ? refuse(locked, 409) : { value: { s, p } };
+};
+
+export const pickSection = (sections: readonly Section[], found: { s: SectionRef; p: Proposal }): Asked<{ section: Section; p: Proposal }> => {
+  const section = sectionById(sections, found.s.id);
+  return section ? { value: { section, p: found.p } } : refuse(sectionNotFound, 404);
+};
+
+const sectionNotFound: Problem = { code: "SECTION_NOT_FOUND", message: "No section has that id.", fix: "GET /api/v1/proposals/:id lists its sections." };
+
+export const newSectionRequest = (b: Body) => {
+  const kind = newSectionKind(b);
+  if (!kind.ok) return kind;
+  const shape = newSection(kind.value);
+  const change = sectionBody(b, shape);
+  return change.ok ? { ok: true as const, value: { kind: kind.value, shape, change: change.value } } : change;
+};
+
+export const sectionChange = (b: Body, section: Section): Checked<SectionChange> => {
+  const change = sectionBody(b, section);
+  if (!change.ok) return change;
+  const stranger = strangerProblem(b, section);
+  return stranger ? { ok: false, problem: stranger } : change;
+};
+
+export const priceRequest = (b: Body, was: PriceItem | undefined) => {
+  const f = priceItemBody(b, was);
+  if (!f.ok) return f;
+  const row = priceFields(f.value);
+  if (!row) return { ok: false as const, problem: { code: "PRICE_ITEM_INVALID", message: "That price list item is not complete.", fix: 'Send {"name": "…", "unit_price_cents": 180000}.' } };
+  return { ok: true as const, value: row };
+};
+
+export const priceJson = (i: PriceItem) => ({ id: i.id, name: i.name, description: i.description, unit_price_cents: i.unit_price, unit: i.unit, recurring: i.recurring });

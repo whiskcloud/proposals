@@ -24,3 +24,5 @@ export const problem = (a: Answer) => {
   const e = a.body.error as { message?: string } | string | undefined;
   return typeof e === "string" ? e : e?.message ?? "Something went wrong. Try again.";
 };
+
+export const batchAt = (c: Challenge, start: number) => (start > c.maxnumber ? undefined : batchFrom(start, c.maxnumber));

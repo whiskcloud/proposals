@@ -1,6 +1,7 @@
 //purity:shell
 import { isDemo, resetDemo } from "./demo.js";
 import { deliverWebhookNow, sendEmailNow } from "./events.js";
+import { io } from "./io.js";
 import * as store from "./store.js";
 import { inngest } from "./whisk.js";
 
@@ -16,7 +17,7 @@ export const sendEmail = inngest.createFunction(
       await store.markEmail(Number(event.data.event.data.email_id), "failed", error.message);
     },
   },
-  async ({ event, step }) => step.run("send", () => sendEmailNow(Number(event.data.email_id), false)),
+  async ({ event, step }) => step.run("send", () => sendEmailNow(io, Number(event.data.email_id), false)),
 );
 
 export const deliverWebhook = inngest.createFunction(
@@ -29,7 +30,7 @@ export const deliverWebhook = inngest.createFunction(
       await store.deliveryFailed(Number(event.data.event.data.delivery_id));
     },
   },
-  async ({ event, step }) => step.run("deliver", () => deliverWebhookNow(Number(event.data.delivery_id))),
+  async ({ event, step }) => step.run("deliver", () => deliverWebhookNow(io, Number(event.data.delivery_id))),
 );
 
 const resetStep = "reset";

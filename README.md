@@ -155,8 +155,10 @@ src/*-rules.ts       pure: the decisions the routes, API and store act on
 src/store.ts         one small query per function
 src/proposals.ts     what the page shows, alerts and webhook bodies
 src/events.ts        email and webhooks, recorded first and sent through the Whisk queue
-src/routes/          client.ts (/p/<token>) and staff.ts (everything else)
-src/api.ts           the JSON API at /api/v1; src/requests.ts is its pure half (checks, shapes)
+src/routes/          client.ts (/p/<token>), staff.ts and site.ts (sign-in, not found, crashes)
+src/apiCalls.ts      the JSON API at /api/v1; src/requests.ts checks and shapes it
+src/ports.ts         what a handler may do (database, clock, Whisk, PDF); src/io.ts does it
+src/web.ts, api.ts   turn a request into a value and an answer into a response
 src/views/           server-rendered HTML and the stylesheet
 src/pdf.ts           the accepted proposal as a PDF
 src/demo.ts          the live demo's guest button and nightly reset; off unless DEMO=1

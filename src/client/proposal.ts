@@ -1,8 +1,9 @@
 //purity:shell
 import { confetti } from "./confetti.js";
 import { holder } from "./holder.js";
-import { post, problem } from "./post.js";
-import { changed, docked, drawing, inked, isDrawn, isOpen, isPreview, padPoint, showsDock, signatureFrom, signatureKind, takesChoices, type Data, type Ink, type Point } from "./proposal-state.js";
+import { post } from "./post.js";
+import { acceptProposal, askQuestion, declineProposal } from "./proposal-flows.js";
+import { canvasSize, changed, docked, drawing, inked, inkScale, isDrawn, isOpen, padPoint, penPath, showsDock, signatureKind, takesChoices, type Data, type Ink, type Point } from "./proposal-state.js";
 import { normalise, type Selections } from "../pricing.js";
 
 const data = JSON.parse(document.getElementById("data")!.textContent!) as Data;
@@ -76,16 +77,17 @@ if (open) {
   document.addEventListener("visibilitychange", () => setTimeout(count, 2000));
 }
 
+const formScreen = (f: HTMLFormElement) => ({ say: (text: string) => $(".err", f)!.replaceChildren(text), reload: () => location.reload() });
+const busyButton = (f: HTMLFormElement) => {
+  const btn = $<HTMLButtonElement>("button[type=submit]", f)!;
+  return { busy: (on: boolean) => btn.toggleAttribute("disabled", on), label: (text: string) => btn.lastChild!.replaceWith(text) };
+};
+
 $$<HTMLFormElement>("[data-ask]").forEach((f) =>
-  f.addEventListener("submit", async (e) => {
+  f.addEventListener("submit", (e) => {
     e.preventDefault();
-    const fd = new FormData(f);
-    const btn = $<HTMLButtonElement>("button[type=submit]", f)!;
-    btn.toggleAttribute("disabled", true);
-    const a = await post(`/p/${data.token}/questions`, Object.fromEntries(fd)).catch(() => null);
-    if (a?.ok) return location.replace(`/p/${data.token}#questions`), location.reload();
-    $(".err", f)!.replaceChildren(a ? problem(a) : "No connection. Try again.");
-    btn.toggleAttribute("disabled", false);
+    const reload = () => (location.replace(`/p/${data.token}#questions`), location.reload());
+    void askQuestion(post, { ...formScreen(f), ...busyButton(f), reload }, data.token, Object.fromEntries(new FormData(f)));
   }),
 );
 
@@ -107,17 +109,17 @@ if (acceptDialog) {
 
   const paint = () => {
     const r = canvas.getBoundingClientRect();
-    canvas.setAttribute("width", String(r.width * devicePixelRatio));
-    canvas.setAttribute("height", String(r.height * devicePixelRatio));
-    ctx.setTransform(canvas.width / 1000, 0, 0, canvas.height / 300, 0, 0);
+    const size = canvasSize(r.width, r.height, devicePixelRatio);
+    canvas.setAttribute("width", size.width);
+    canvas.setAttribute("height", size.height);
+    ctx.setTransform(...inkScale(canvas.width, canvas.height));
     ctx.lineWidth = 4;
     ctx.lineCap = ctx.lineJoin = "round";
     ctx.strokeStyle = getComputedStyle(document.body).color;
-    for (const s of ink.read()) {
+    for (const [first, ...rest] of ink.read().map(penPath)) {
       ctx.beginPath();
-      s.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
-      const [dot, more] = s;
-      if (!more) ctx.lineTo(dot[0] + 1, dot[1]);
+      ctx.moveTo(...first);
+      rest.forEach((point) => ctx.lineTo(...point));
       ctx.stroke();
     }
   };
@@ -150,33 +152,19 @@ if (acceptDialog) {
     paint();
   });
 
-  f.addEventListener("submit", async (e) => {
+  f.addEventListener("submit", (e) => {
     e.preventDefault();
     const fd = new FormData(f);
-    const btn = $<HTMLButtonElement>("button[type=submit]", f)!;
-    const err = $(".err", f)!;
-    const preview = isPreview(data);
-    if (preview) return void err.replaceChildren("Preview only. Your client signs here.");
-    const signature = signatureFrom(kind(), ink.read(), fd.get("name"));
-    btn.toggleAttribute("disabled", true);
-    btn.lastChild!.replaceWith(" Signing…");
-    const a = await post(`/p/${data.token}/accept`, { name: fd.get("name"), email: fd.get("email"), signature, selections: selection.read() }).catch(() => null);
-    if (a?.ok) return void location.assign(`/p/${data.token}?accepted=1#accepted`);
-    err.replaceChildren(a ? problem(a) : "No connection. Try again.");
-    btn.toggleAttribute("disabled", false);
-    btn.lastChild!.replaceWith(" Accept and sign");
+    const screen = { ...formScreen(f), ...busyButton(f), go: (url: string) => location.assign(url) };
+    void acceptProposal(post, screen, data, { kind: kind(), strokes: ink.read(), name: fd.get("name"), email: fd.get("email"), selections: selection.read() });
   });
 }
 
 if (declineDialog) {
   const f = $<HTMLFormElement>("form", declineDialog)!;
-  f.addEventListener("submit", async (e) => {
+  f.addEventListener("submit", (e) => {
     e.preventDefault();
-    const preview = isPreview(data);
-    if (preview) return void $(".err", f)!.replaceChildren("Preview only.");
-    const a = await post(`/p/${data.token}/decline`, { reason: new FormData(f).get("reason") }).catch(() => null);
-    if (a?.ok) return void location.reload();
-    $(".err", f)!.replaceChildren(a ? problem(a) : "No connection. Try again.");
+    void declineProposal(post, formScreen(f), data, new FormData(f).get("reason"));
   });
 }
 

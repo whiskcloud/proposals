@@ -1,397 +1,377 @@
-//purity:shell
-import type { Context, Hono } from "hono";
-import { randomBytes } from "node:crypto";
-import { starterItems } from "../api-rules.js";
+import type { Hono } from "hono";
+import { actor, failed, flash, idOf, json, noContent, notFound, redirect, type Answer, type Answering, type On, type Page, type PageHandler, type PageRequest } from "../answers.js";
+import { answerTo, replyTo, sectionById, starterItems } from "../api-rules.js";
 import * as edit from "../editing.js";
 import { answerEmail, followUpEmail, proposalEmail, testEmail } from "../emails.js";
-import { isDemo } from "../demo.js";
 import { email, emit } from "../events.js";
-import { addDays, dayIn, isEmail, slugify, text, type Proposal } from "../model.js";
+import { canAdmin } from "../identity.js";
+import { readIf } from "../in-turn.js";
+import { addDays, dayIn, isEmail, isLocked, slugify, text, type Proposal } from "../model.js";
+import type { Io } from "../ports.js";
 import { isAccepted } from "../proposal-view.js";
-import { view, webhook } from "../proposals.js";
-import { addsFromList, back, canFollowUp, changesShape, exportCsv, formFields, homeList, isPricing, isTemplate, lockedOrNot, moveDirection, needsSecret, newKind, removes, sendForm, settingsError, uploadRequest, type UploadBody } from "../staff-rules.js";
-import * as store from "../store.js";
+import { starterSections, view, webhook } from "../proposals.js";
+import { back, canFollowUp, editedSettings, exportCsv, formFields, homeList, itemById, listPick, moveDirection, newKind, proposalChange, sectionEdit, sending, uploadRequest, type UploadBody } from "../staff-rules.js";
+import { posInt } from "../values.js";
 import { message } from "../views/parts.js";
 import { proposalPage } from "../views/proposal.js";
 import * as views from "../views/staff.js";
-import { actor, baseUrl, clientLink, flash, idParam, img, notFound, posInt, render, who } from "../web.js";
-import { canAdmin, log, whiskApi } from "../whisk.js";
 
-const fields = async (c: Context) => formFields(await c.req.parseBody({ all: true }));
+type Then = (p: Proposal) => Answering;
 
-const isAutosave = (c: Context) => c.req.header("x-autosave") === "1";
-const saved = (c: Context, to: string) => {
-  const autosave = isAutosave(c);
-  return autosave ? c.body(null, 204) : c.redirect(to, 303);
-};
+const fields = (req: PageRequest) => req.form().then(formFields);
+const isAutosave = (req: PageRequest) => req.header("x-autosave") === "1";
+const saved = (req: PageRequest, to: string) => (isAutosave(req) ? noContent : redirect(to));
+const owner = (req: PageRequest) => ({ email: req.who.email ?? "", name: actor(req.who) });
+const today = (io: Io) => dayIn(io.now());
 
-const owner = (c: Context) => {
-  const id = who(c);
-  return { email: id.email ?? "", name: actor(id) };
-};
-const ownerFields = (c: Context) => ((o) => ({ owner_email: o.email, owner_name: o.name }))(owner(c));
+const withProposal = (io: Io, req: PageRequest, what: string, next: Then) => io.store.proposalById(idOf(req)).then((p) => (p ? next(p) : notFound(what)));
 
-const today = () => dayIn(new Date());
+const gone = failed(404, "NOT_FOUND", "That proposal no longer exists.");
+const decided = failed(409, "LOCKED", "This proposal has been decided and can't change.");
 
-type Editable = { ok: true; p: Proposal } | { ok: false; response: Response };
-
-const gone = (c: Context) => c.json({ error: { code: "NOT_FOUND", message: "That proposal no longer exists." } }, 404);
-const decided = (c: Context) => c.json({ error: { code: "LOCKED", message: "This proposal has been decided and can't change." } }, 409);
-
-const editable = async (c: Context, id: number): Promise<Editable> => {
-  const found = await store.proposalById(id);
-  const autosave = isAutosave(c);
-  if (!found) return { ok: false, response: await (autosave ? gone(c) : notFound(c, "proposal")) };
-  const { p, locked } = lockedOrNot(found);
-  if (locked) return { ok: false, response: autosave ? decided(c) : c.redirect(`/proposals/${p.id}`, 303) };
-  return { ok: true, p };
-};
-
-const refuseUpload = (c: Context, code: string, message: string, status: 400 | 502) => c.json({ error: { code, message } }, status);
-
-const upload = async (c: Context, save: (uploadId: string) => Promise<unknown>) => {
-  const demo = isDemo();
-  if (demo) return refuseUpload(c, "DEMO", "Pictures can't be added in the demo.", 400);
-  const request = uploadRequest((await c.req.json().catch(() => ({}))) as UploadBody);
-  const answers = {
-    refuse: async (r: { code: string; message: string }) => refuseUpload(c, r.code, r.message, 400),
-    save: async (r: { uploadId: string }) => {
-      await save(r.uploadId);
-      return c.json({ ok: true });
-    },
-    sign: async (r: { filename: string; content_type: string; max_bytes: number }) => {
-      try {
-        const up = await whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", { filename: r.filename, content_type: r.content_type, max_bytes: r.max_bytes, visibility: "public" });
-        return c.json({ id: up.id, url: up.url, fields: up.fields });
-      } catch (err) {
-        log.warn({ request_id: who(c).requestId, err: String(err) }, "upload not authorised");
-        return refuseUpload(c, "UPLOAD_UNAVAILABLE", "Whisk could not start the upload. Try again in a minute.", 502);
-      }
-    },
-  };
-  return answers[request.kind](request as never);
-};
-
-export const staffRoutes = (app: Hono) => {
-
-  app.get("/", async (c) => {
-    const now = new Date();
-    const all = await store.proposals(false);
-    const { filter, list } = homeList(all, c.req.query("show"), now);
-    const [s, feed] = await Promise.all([store.settings(), store.recentActivity(8)]);
-    return render(c, "Proposals", views.home({ list, all, filter, feed, currency: s.currency, now, flash: flash(c) }), { tab: "proposals" });
+const editable = (io: Io, req: PageRequest, id: number, next: Then): Promise<Answer> =>
+  io.store.proposalById(id).then((p) => {
+    if (!p) return isAutosave(req) ? gone : notFound("proposal");
+    if (isLocked(p)) return isAutosave(req) ? decided : redirect(`/proposals/${p.id}`);
+    return next(p);
   });
 
-  const starter = async (id: number) => {
-    await store.addSection(id, { kind: "text", heading: "The project", body: "", pick_one: false });
-    await store.addSection(id, edit.newSection("pricing"));
-  };
+const editing =
+  (handler: (io: Io, req: PageRequest, p: Proposal) => Answering): PageHandler =>
+  (io, req) =>
+    editable(io, req, idOf(req), (p) => handler(io, req, p));
 
-  app.post("/proposals/new", async (c) => {
-    const s = await store.settings();
-    const id = await store.createProposal({ ...edit.blankProposal(s, today(), addDays), ...ownerFields(c) });
-    await starter(id);
-    await store.log(id, "created", actor(who(c)));
-    return c.redirect(`/proposals/${id}`, 303);
-  });
+const refuseUpload = (code: string, why: string, status: 400 | 502 = 400) => failed(status, code, why);
 
-  app.post("/templates/:id/use", async (c) => {
-    const t = await store.proposalById(idParam(c));
-    if (!t) return notFound(c, "template");
-    const id = await store.duplicate(t.id, false, owner(c));
-    if (!id) return notFound(c, "template");
-    const s = await store.settings();
-    await store.updateProposal(id, { expires_on: addDays(today(), s.valid_days) });
-    await store.log(id, "created", actor(who(c)), `From the template ${t.title}`);
-    return c.redirect(`/proposals/${id}`, 303);
-  });
-
-  app.get("/proposals/:id", async (c) => {
-    const p = await store.proposalById(idParam(c));
-    if (!p) return notFound(c, "proposal");
-    const wasAccepted = isAccepted(p);
-    const [sections, activity, questions, prices, accepted] = await Promise.all([
-      store.sectionsFor(p.id),
-      store.activity(p.id),
-      store.questions(p.id),
-      store.priceList(),
-      wasAccepted ? store.acceptance(p.id) : Promise.resolve(undefined),
-    ]);
-    return render(c, p.title, views.editor({ p, sections, activity, questions, prices, link: clientLink(p.token), now: new Date(), flash: flash(c), accepted, img }), {
-      tab: p.is_template ? "templates" : "proposals",
+const signUpload = (io: Io, req: PageRequest, r: { filename: string; content_type: string; max_bytes: number }) =>
+  io
+    .whiskApi<{ id: string; url: string; fields: Record<string, string> }>("/uploads", { filename: r.filename, content_type: r.content_type, max_bytes: r.max_bytes, visibility: "public" })
+    .then((up) => json({ id: up.id, url: up.url, fields: up.fields }))
+    .catch((err: unknown) => {
+      io.log.warn({ request_id: req.who.requestId, err: String(err) }, "upload not authorised");
+      return refuseUpload("UPLOAD_UNAVAILABLE", "Whisk could not start the upload. Try again in a minute.", 502);
     });
-  });
 
-  app.post("/proposals/:id", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    const f = await fields(c);
-    const dropCover = removes(f, "cover");
-    await store.updateProposal(p.id, { ...edit.proposalFields(f, p), ...(dropCover ? { cover_upload_id: null } : {}) });
-    await store.refreshValue(p.id);
-    return saved(c, back(p));
+const upload = (io: Io, req: PageRequest, save: (uploadId: string) => Promise<unknown>): Answering => {
+  if (io.demo) return refuseUpload("DEMO", "Pictures can't be added in the demo.");
+  return req.json().then((body): Answering => {
+    const r = uploadRequest(body as UploadBody);
+    if (r.kind === "refuse") return refuseUpload(r.code, r.message);
+    if (r.kind === "save") return save(r.uploadId).then(() => json({ ok: true }));
+    return signUpload(io, req, r);
   });
+};
 
-  app.post("/proposals/:id/cover", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    return upload(c, (uploadId) => store.updateProposal(p.id, { cover_upload_id: uploadId }));
+const home: PageHandler = (io, req) => {
+  const now = io.now();
+  return io.store.proposals(false).then((all) => {
+    const { filter, list } = homeList(all, req.query("show"), now);
+    return io.all([io.store.settings(), io.store.recentActivity(8)]).then(([s, feed]): Page => ({
+      title: "Proposals",
+      body: views.home({ list, all, filter, feed, currency: s.currency, now, flash: flash(req) }),
+      tab: "proposals",
+    }));
   });
+};
 
-  app.post("/proposals/:id/sections", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    const kind = newKind(edit.one(await fields(c), "kind"));
-    if (!kind) return c.redirect(back(p), 303);
-    const sid = await store.addSection(p.id, edit.newSection(kind));
+const create: PageHandler = (io, req) =>
+  io.store
+    .settings()
+    .then((s) => io.store.createProposal({ ...edit.blankProposal(s, today(io), addDays), owner_email: owner(req).email, owner_name: owner(req).name }))
+    .then((id) =>
+      starterSections(io, id)
+        .then(() => io.store.log(id, "created", actor(req.who)))
+        .then(() => redirect(`/proposals/${id}`)),
+    );
+
+const startFrom = (io: Io, req: PageRequest, t: Proposal, id: number) =>
+  io.store
+    .settings()
+    .then((s) => io.store.updateProposal(id, { expires_on: addDays(today(io), s.valid_days) }))
+    .then(() => io.store.log(id, "created", actor(req.who), `From the template ${t.title}`))
+    .then(() => redirect(`/proposals/${id}`));
+
+const useTemplate: PageHandler = (io, req) =>
+  withProposal(io, req, "template", (t) => io.store.duplicate(t.id, false, owner(req)).then((id) => (id ? startFrom(io, req, t, id) : notFound("template"))));
+
+const editor: PageHandler = (io, req) =>
+  withProposal(io, req, "proposal", (p) =>
+    io
+      .all([io.store.sectionsFor(p.id), io.store.activity(p.id), io.store.questions(p.id), io.store.priceList(), readIf(isAccepted(p) && p.id, io.store.acceptance)])
+      .then(([sections, activity, questions, prices, accepted]): Page => ({
+        title: p.title,
+        body: views.editor({ p, sections, activity, questions, prices, link: io.link(p.token), now: io.now(), flash: flash(req), accepted, img: io.img }),
+        tab: p.is_template ? "templates" : "proposals",
+      })),
+  );
+
+const update = editing((io, req, p) =>
+  fields(req)
+    .then((f) => io.store.updateProposal(p.id, proposalChange(f, p)))
+    .then(() => io.store.refreshValue(p.id))
+    .then(() => saved(req, back(p))),
+);
+
+const cover = editing((io, req, p) => upload(io, req, (uploadId) => io.store.updateProposal(p.id, { cover_upload_id: uploadId })));
+
+const createSection = (io: Io, p: Proposal, kind: edit.NewKind) =>
+  io.store.addSection(p.id, edit.newSection(kind)).then((sid) => {
     const rows = starterItems(kind);
-    if (rows) await store.saveItems(sid, rows);
-    await store.updateProposal(p.id, {});
-    return c.redirect(back(p, undefined, `#s${sid}`), 303);
+    return (rows ? io.store.saveItems(sid, rows) : Promise.resolve())
+      .then(() => io.store.updateProposal(p.id, {}))
+      .then(() => redirect(back(p, undefined, `#s${sid}`)));
   });
 
-  type Found = { ok: true; s: NonNullable<Awaited<ReturnType<typeof store.sectionOf>>>; p: Proposal } | { ok: false; response: Response };
+const addSection = editing((io, req, p) =>
+  fields(req).then((f) => {
+    const kind = newKind(edit.one(f, "kind"));
+    return kind ? createSection(io, p, kind) : redirect(back(p));
+  }),
+);
 
-  const sectionAndProposal = async (c: Context): Promise<Found> => {
-    const s = await store.sectionOf(idParam(c));
-    const autosave = isAutosave(c);
-    if (!s) return { ok: false, response: await (autosave ? c.json({ error: { code: "NOT_FOUND", message: "That section no longer exists." } }, 404) : notFound(c, "section")) };
-    const found = await editable(c, s.proposal_id);
-    return found.ok ? { ok: true, s, p: found.p } : found;
-  };
+type SectionRef = { readonly id: number; readonly proposal_id: number; readonly kind: "text" | "pricing" | "image" };
 
-  const saveLines = async (proposalId: number, sectionId: number, f: edit.Fields) => {
-    const section = (await store.sectionsFor(proposalId)).find((x) => x.id === sectionId);
-    const wantsList = addsFromList(f);
-    const fromList = wantsList ? await store.priceItem(posInt(edit.one(f, "from_list"))) : undefined;
-    if (section) await store.saveItems(sectionId, edit.items(f, section, fromList));
-  };
-
-  app.post("/sections/:id", async (c) => {
-    const found = await sectionAndProposal(c);
-    if (!found.ok) return found.response;
-    const { s, p } = found;
-    const f = await fields(c);
-    await store.updateSection(s.id, edit.sectionFields(f, s));
-    const pricing = isPricing(s);
-    if (pricing) await saveLines(p.id, s.id, f);
-    await store.refreshValue(p.id);
-    const structural = changesShape(f);
-    return structural ? c.redirect(back(p, undefined, `#s${s.id}`), 303) : saved(c, back(p, undefined, `#s${s.id}`));
-  });
-
-  app.post("/sections/:id/move", async (c) => {
-    const found = await sectionAndProposal(c);
-    if (!found.ok) return found.response;
-    const by = moveDirection(edit.one(await fields(c), "by"));
-    await store.moveSection(found.p.id, found.s.id, by);
-    return c.redirect(back(found.p, undefined, `#s${found.s.id}`), 303);
-  });
-
-  app.post("/sections/:id/delete", async (c) => {
-    const found = await sectionAndProposal(c);
-    if (!found.ok) return found.response;
-    await store.deleteSection(found.s.id);
-    await store.refreshValue(found.p.id);
-    return c.redirect(back(found.p), 303);
-  });
-
-  app.post("/sections/:id/image", async (c) => {
-    const found = await sectionAndProposal(c);
-    if (!found.ok) return found.response;
-    return upload(c, (uploadId) => store.updateSection(found.s.id, { image_upload_id: uploadId }));
-  });
-
-  app.get("/proposals/:id/preview", async (c) => {
-    const p = await store.proposalById(idParam(c));
-    if (!p) return notFound(c, "proposal");
-    const v = await view(p, new Date(), true);
-    c.header("Cache-Control", "no-store");
-    return c.html(proposalPage({ ...v, questions: [], token: p.token, img, justAccepted: false }));
-  });
-
-  app.get("/proposals/:id/send", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    const template = isTemplate(p);
-    if (template) return c.redirect(back(p), 303);
-    return render(c, "Send", views.sendPage(p, clientLink(p.token)));
-  });
-
-  app.post("/proposals/:id/send", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    const template = isTemplate(p);
-    if (template) return c.redirect(back(p), 303);
-    const f = await fields(c);
-    const { name, to, byEmail, next, error } = sendForm(f, p);
-    if (error) return render(c, "Send", views.sendPage(next, clientLink(p.token), error), { status: 400 });
-    await store.updateProposal(p.id, { client_name: name, client_email: to });
-    await store.markSent(p.id);
-    const by = owner(c);
-    await store.log(p.id, "sent", by.name, byEmail ? `Emailed to ${to}` : "Link copied");
-    const s = await store.settings();
-    if (byEmail) await email("proposal", proposalEmail(s, next, clientLink(p.token), text(edit.one(f, "note"), 4000), by.email || p.owner_email));
-    const sent = (await store.proposalById(p.id))!;
-    await webhook("proposal.sent", sent);
-    return c.redirect(back(p, byEmail ? "sent" : "marked"), 303);
-  });
-
-  app.post("/proposals/:id/follow-up", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    const sendable = canFollowUp(p);
-    if (!sendable) return c.redirect(back(p), 303);
-    const by = owner(c);
-    const note = text(edit.one(await fields(c), "note"), 2000);
-    await email("follow_up", followUpEmail(await store.settings(), p, clientLink(p.token), note, by.email || p.owner_email));
-    await store.markFollowedUp(p.id);
-    await store.log(p.id, "follow_up", by.name, note);
-    return c.redirect(back(p, "followed"), 303);
-  });
-
-  app.post("/proposals/:id/draft", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    await store.backToDraft(p.id);
-    await store.log(p.id, "draft", actor(who(c)));
-    return c.redirect(back(p, "draft"), 303);
-  });
-
-  app.post("/proposals/:id/questions/:qid", async (c) => {
-    const found = await editable(c, idParam(c));
-    if (!found.ok) return found.response;
-    const { p } = found;
-    const body = text(edit.one(await fields(c), "answer"), 2000);
-    if (!body) return c.redirect(back(p, undefined, "#questions"), 303);
-    const by = actor(who(c));
-    const q = await store.answer(p.id, idParam(c, "qid"), body, by);
-    if (!q) return c.redirect(back(p, undefined, "#questions"), 303);
-    await store.log(p.id, "answer", by, body);
-    const to = q.asked_email || p.client_email;
-    const reachable = isEmail(to);
-    if (reachable) await email("answer", answerEmail(await store.settings(), p, to, clientLink(p.token), { body: q.body, answer: body, by }));
-    return c.redirect(back(p, "answered", "#questions"), 303);
-  });
-
-  app.post("/proposals/:id/duplicate", async (c) => {
-    const p = await store.proposalById(idParam(c));
-    if (!p) return notFound(c, "proposal");
-    const id = await store.duplicate(p.id, p.is_template, owner(c), `${p.title} (copy)`);
-    if (!id) return notFound(c, "proposal");
-    const template = isTemplate(p);
-    if (!template) await store.updateProposal(id, { expires_on: addDays(today(), (await store.settings()).valid_days) });
-    await store.log(id, "created", actor(who(c)), `Copied from ${p.title}`);
-    return c.redirect(`/proposals/${id}?ok=copied`, 303);
-  });
-
-  app.post("/proposals/:id/template", async (c) => {
-    const p = await store.proposalById(idParam(c));
-    if (!p) return notFound(c, "proposal");
-    const id = await store.duplicate(p.id, true, owner(c));
-    return c.redirect(id ? `/proposals/${id}?ok=template` : "/templates", 303);
-  });
-
-  app.post("/proposals/:id/delete", async (c) => {
-    const p = await store.proposalById(idParam(c));
-    if (!p) return notFound(c, "proposal");
-    await store.deleteProposal(p.id);
-    return c.redirect(p.is_template ? "/templates?ok=deleted" : "/?ok=deleted", 303);
-  });
-
-  app.get("/templates", async (c) => render(c, "Templates", views.templatesPage(await store.proposals(true), flash(c)), { tab: "templates" }));
-
-  app.get("/prices", async (c) => {
-    const [items, s] = await Promise.all([store.priceList(), store.settings()]);
-    const editing = items.find((i) => i.id === posInt(c.req.query("edit")));
-    return render(c, "Price list", views.pricesPage(items, s.currency, editing, flash(c)), { tab: "prices" });
-  });
-
-  const savePrice = async (c: Context, id: number | null) => {
-    const f = edit.priceFields(await fields(c));
-    if (f) await store.savePriceItem(id, f);
-    return c.redirect(f ? "/prices?ok=saved" : "/prices", 303);
-  };
-  app.post("/prices", (c) => savePrice(c, null));
-  app.post("/prices/:id", (c) => savePrice(c, idParam(c) || null));
-  app.post("/prices/:id/delete", async (c) => {
-    await store.deletePriceItem(idParam(c));
-    return c.redirect("/prices?ok=deleted", 303);
-  });
-
-  const adminOnly = async (c: Context, next: () => Promise<void>) => {
-    const admin = canAdmin(who(c));
-    if (!admin) return render(c, "Not allowed", message("Settings are for owners and admins", ""), { status: 403 });
-    await next();
-  };
-  app.use("/settings", adminOnly);
-  app.use("/settings/*", adminOnly);
-  app.use("/export.csv", adminOnly);
-
-  const settingsView = async (c: Context, error?: string, newKey?: string) => {
-    const [s, emails, deliveries, keys] = await Promise.all([store.settings(), store.recentEmails(12), store.recentDeliveries(12), store.apiKeys()]);
-    const api = { keys, base: `${baseUrl()}/api/v1`, newKey };
-    return render(c, "Settings", views.settingsPage({ s, emails, deliveries, api, logoUrl: s.logo_upload_id ? img(s.logo_upload_id, 200) : null, demo: isDemo(), flash: flash(c), error, now: new Date() }), {
-      tab: "settings",
-      status: error ? 400 : 200,
+const onSection =
+  (handler: (io: Io, req: PageRequest, s: SectionRef, p: Proposal) => Answering): PageHandler =>
+  (io, req) =>
+    io.store.sectionOf(idOf(req)).then((s) => {
+      if (!s) return isAutosave(req) ? failed(404, "NOT_FOUND", "That section no longer exists.") : notFound("section");
+      return editable(io, req, s.proposal_id, (p) => handler(io, req, s, p));
     });
-  };
 
-  app.get("/settings", (c) => settingsView(c));
-
-  app.post("/settings", async (c) => {
-    const s = await store.settings();
-    const f = await fields(c);
-    const next = edit.settingsFields(f, s, isDemo());
-    const error = settingsError(next);
-    if (error) return settingsView(c, error);
-    const missing = needsSecret(next, s);
-    const secret = missing ? { webhook_secret: `whsec_${randomBytes(24).toString("base64url")}` } : {};
-    const dropLogo = removes(f, "logo");
-    await store.saveSettings({ ...next, ...secret, ...(dropLogo ? { logo_upload_id: null } : {}) });
-    return c.redirect("/settings?ok=saved", 303);
+const saveLines = (io: Io, proposalId: number, sectionId: number, f: edit.Fields) =>
+  io.store.sectionsFor(proposalId).then((all) => {
+    const section = sectionById(all, sectionId);
+    return readIf(listPick(f), io.store.priceItem).then((fromList) => (section ? io.store.saveItems(sectionId, edit.items(f, section, fromList)) : undefined));
   });
 
-  app.post("/settings/keys", async (c) => {
-    const label = text(edit.one(await fields(c), "label"), 80);
-    if (!label) return settingsView(c, "Give the key a name, like the system that will use it.");
-    const id = who(c);
-    const key = await store.createKey(label, id.email || actor(id));
-    log.info({ request_id: id.requestId, key: label }, "API key made");
-    return settingsView(c, undefined, key);
+const updateSection = onSection((io, req, s, p) =>
+  fields(req).then((f) => {
+    const { pricing, reshaped, to } = sectionEdit(f, s, p);
+    return io.store
+      .updateSection(s.id, edit.sectionFields(f, s))
+      .then(() => (pricing ? saveLines(io, p.id, s.id, f) : undefined))
+      .then(() => io.store.refreshValue(p.id))
+      .then(() => (reshaped ? redirect(to) : saved(req, to)));
+  }),
+);
+
+const moveSection = onSection((io, req, s, p) =>
+  fields(req)
+    .then((f) => io.store.moveSection(p.id, s.id, moveDirection(edit.one(f, "by"))))
+    .then(() => redirect(back(p, undefined, `#s${s.id}`))),
+);
+
+const deleteSection = onSection((io, _req, s, p) =>
+  io.store
+    .deleteSection(s.id)
+    .then(() => io.store.refreshValue(p.id))
+    .then(() => redirect(back(p))),
+);
+
+const sectionImage = onSection((io, req, s) => upload(io, req, (uploadId) => io.store.updateSection(s.id, { image_upload_id: uploadId })));
+
+const preview: PageHandler = (io, req) =>
+  withProposal(io, req, "proposal", (p) =>
+    view(io, p, io.now(), true).then((v) => ({ doc: proposalPage({ ...v, questions: [], token: p.token, img: io.img, justAccepted: false }), headers: { "Cache-Control": "no-store" } })),
+  );
+
+const sendPage = editing((io, _req, p) => (p.is_template ? redirect(back(p)) : { title: "Send", body: views.sendPage(p, io.link(p.token)) }));
+
+const deliver = (io: Io, p: Proposal, by: ReturnType<typeof owner>, send: ReturnType<typeof sending>) =>
+  io.store
+    .updateProposal(p.id, send.fields)
+    .then(() => io.store.markSent(p.id))
+    .then(() => io.store.log(p.id, "sent", by.name, send.detail))
+    .then(() => io.store.settings())
+    .then((s) => (send.byEmail ? email(io, "proposal", proposalEmail(s, send.next, io.link(p.token), send.note, send.replyTo)) : undefined))
+    .then(() => io.store.proposalById(p.id))
+    .then((sent) => webhook(io, "proposal.sent", sent!))
+    .then(() => redirect(back(p, send.done)));
+
+const sendOut = editing((io, req, p) => {
+  if (p.is_template) return redirect(back(p));
+  const by = owner(req);
+  return fields(req).then((f): Answering => {
+    const send = sending(f, p, by);
+    if (send.error) return { title: "Send", body: views.sendPage(send.next, io.link(p.token), send.error), status: 400 };
+    return deliver(io, p, by, send);
+  });
+});
+
+const followUp = editing((io, req, p) => {
+  if (!canFollowUp(p)) return redirect(back(p));
+  const by = owner(req);
+  return fields(req).then((f) => {
+    const note = text(edit.one(f, "note"), 2000);
+    return io.store
+      .settings()
+      .then((s) => email(io, "follow_up", followUpEmail(s, p, io.link(p.token), note, replyTo(by, p))))
+      .then(() => io.store.markFollowedUp(p.id))
+      .then(() => io.store.log(p.id, "follow_up", by.name, note))
+      .then(() => redirect(back(p, "followed")));
+  });
+});
+
+const toDraft = editing((io, req, p) =>
+  io.store
+    .backToDraft(p.id)
+    .then(() => io.store.log(p.id, "draft", actor(req.who)))
+    .then(() => redirect(back(p, "draft"))),
+);
+
+const mailAnswer = (io: Io, p: Proposal, to: string, asked: { body: string; answer: string; by: string }) =>
+  io.store.settings().then((s) => email(io, "answer", answerEmail(s, p, to, io.link(p.token), asked)));
+
+const saveAnswer = (io: Io, req: PageRequest, p: Proposal, body: string) => {
+  const by = actor(req.who);
+  return io.store.answer(p.id, idOf(req, "qid"), body, by).then((q) => {
+    if (!q) return redirect(back(p, undefined, "#questions"));
+    const to = answerTo(q, p);
+    return io.store
+      .log(p.id, "answer", by, body)
+      .then(() => (to ? mailAnswer(io, p, to, { body: q.body, answer: body, by }) : undefined))
+      .then(() => redirect(back(p, "answered", "#questions")));
+  });
+};
+
+const answer = editing((io, req, p) =>
+  fields(req).then((f) => {
+    const body = text(edit.one(f, "answer"), 2000);
+    return body ? saveAnswer(io, req, p, body) : redirect(back(p, undefined, "#questions"));
+  }),
+);
+
+const freshExpiry = (io: Io, id: number) => io.store.settings().then((s) => io.store.updateProposal(id, { expires_on: addDays(today(io), s.valid_days) }));
+
+const copied = (io: Io, req: PageRequest, p: Proposal, id: number) =>
+  (p.is_template ? Promise.resolve() : freshExpiry(io, id))
+    .then(() => io.store.log(id, "created", actor(req.who), `Copied from ${p.title}`))
+    .then(() => redirect(`/proposals/${id}?ok=copied`));
+
+const duplicate: PageHandler = (io, req) =>
+  withProposal(io, req, "proposal", (p) =>
+    io.store.duplicate(p.id, p.is_template, owner(req), `${p.title} (copy)`).then((id) => (id ? copied(io, req, p, id) : notFound("proposal"))),
+  );
+
+const saveAsTemplate: PageHandler = (io, req) =>
+  withProposal(io, req, "proposal", (p) => io.store.duplicate(p.id, true, owner(req)).then((id) => redirect(id ? `/proposals/${id}?ok=template` : "/templates")));
+
+const remove: PageHandler = (io, req) =>
+  withProposal(io, req, "proposal", (p) => io.store.deleteProposal(p.id).then(() => redirect(p.is_template ? "/templates?ok=deleted" : "/?ok=deleted")));
+
+const templates: PageHandler = (io, req) => io.store.proposals(true).then((all) => ({ title: "Templates", body: views.templatesPage(all, flash(req)), tab: "templates" }));
+
+const prices: PageHandler = (io, req) =>
+  io.all([io.store.priceList(), io.store.settings()]).then(([items, s]) => ({
+    title: "Price list",
+    body: views.pricesPage(items, s.currency, itemById(items, posInt(req.query("edit"))), flash(req)),
+    tab: "prices",
+  }));
+
+const savePrice = (io: Io, req: PageRequest, id: number | null) =>
+  fields(req).then((body) => {
+    const f = edit.priceFields(body);
+    return (f ? io.store.savePriceItem(id, f) : Promise.resolve()).then(() => redirect(f ? "/prices?ok=saved" : "/prices"));
+  });
+const addPrice: PageHandler = (io, req) => savePrice(io, req, null);
+const changePrice: PageHandler = (io, req) => savePrice(io, req, idOf(req) || null);
+const deletePrice: PageHandler = (io, req) => io.store.deletePriceItem(idOf(req)).then(() => redirect("/prices?ok=deleted"));
+
+export const adminOnly = (req: PageRequest): Answer | undefined =>
+  canAdmin(req.who) ? undefined : { title: "Not allowed", body: message("Settings are for owners and admins", ""), status: 403 };
+
+const settingsView = (io: Io, req: PageRequest, error?: string, newKey?: string) =>
+  io.all([io.store.settings(), io.store.recentEmails(12), io.store.recentDeliveries(12), io.store.apiKeys()]).then(([s, emails, deliveries, keys]): Page => {
+    const api = { keys, base: `${io.baseUrl()}/api/v1`, newKey };
+    const logoUrl = s.logo_upload_id ? io.img(s.logo_upload_id, 200) : null;
+    return { title: "Settings", body: views.settingsPage({ s, emails, deliveries, api, logoUrl, demo: io.demo, flash: flash(req), error, now: io.now() }), tab: "settings", status: error ? 400 : 200 };
   });
 
-  app.post("/settings/keys/:id/revoke", async (c) => {
-    const k = await store.revokeKey(idParam(c));
-    if (k) log.info({ request_id: who(c).requestId, key: k.label }, "API key turned off");
-    return c.redirect("/settings?ok=key_off#api", 303);
+const settings: PageHandler = (io, req) => settingsView(io, req);
+
+const saveSettings: PageHandler = (io, req) =>
+  io.store.settings().then((s) =>
+    fields(req).then((f): Answering => {
+      const edited = editedSettings(f, s, io.demo, io.newSecret);
+      if (!edited.save) return settingsView(io, req, edited.error);
+      return io.store.saveSettings(edited.save).then(() => redirect("/settings?ok=saved"));
+    }),
+  );
+
+const makeKey = (io: Io, req: PageRequest, label: string) =>
+  io.store.createKey(label, req.who.email || actor(req.who)).then((key) => {
+    io.log.info({ request_id: req.who.requestId, key: label }, "API key made");
+    return settingsView(io, req, undefined, key);
   });
 
-  app.post("/settings/logo", (c) => upload(c, (uploadId) => store.saveSettings({ logo_upload_id: uploadId })));
-
-  app.post("/settings/webhook-test", async (c) => {
-    await emit("ping", { message: "A test from your proposals app." });
-    return c.redirect("/settings?ok=test", 303);
+const createKey: PageHandler = (io, req) =>
+  fields(req).then((f) => {
+    const label = text(edit.one(f, "label"), 80);
+    return label ? makeKey(io, req, label) : settingsView(io, req, "Give the key a name, like the system that will use it.");
   });
 
-  app.post("/settings/email-test", async (c) => {
-    const to = who(c).email ?? "";
-    const reachable = isEmail(to);
-    if (reachable) await email("test", testEmail(await store.settings(), to));
-    return c.redirect("/settings?ok=test", 303);
+const revokeKey: PageHandler = (io, req) =>
+  io.store.revokeKey(idOf(req)).then((k) => {
+    if (k) io.log.info({ request_id: req.who.requestId, key: k.label }, "API key turned off");
+    return redirect("/settings?ok=key_off#api");
   });
 
-  app.get("/export.csv", async (c) => {
-    const now = new Date();
-    const ps = await store.proposals(false);
-    const body = exportCsv(ps, now, clientLink);
-    return c.body(body, 200, { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${slugify("proposals " + today())}.csv"` });
-  });
+const logo: PageHandler = (io, req) => upload(io, req, (uploadId) => io.store.saveSettings({ logo_upload_id: uploadId }));
+
+const webhookTest: PageHandler = (io) => emit(io, "ping", { message: "A test from your proposals app." }).then(() => redirect("/settings?ok=test"));
+
+const mailTest = (io: Io, to: string) => io.store.settings().then((s) => email(io, "test", testEmail(s, to)));
+
+const emailTest: PageHandler = (io, req) => {
+  const to = req.who.email ?? "";
+  return (isEmail(to) ? mailTest(io, to) : Promise.resolve()).then(() => redirect("/settings?ok=test"));
+};
+
+const download: PageHandler = (io) => {
+  const now = io.now();
+  return io.store.proposals(false).then((all) => ({
+    raw: exportCsv(all, now, io.link),
+    status: 200,
+    headers: { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${slugify("proposals " + today(io))}.csv"` },
+  }));
+};
+
+export const staffRoutes = (app: Hono, on: On) => {
+  app.get("/", on.page(home));
+  app.post("/proposals/new", on.page(create));
+  app.post("/templates/:id/use", on.page(useTemplate));
+  app.get("/proposals/:id", on.page(editor));
+  app.post("/proposals/:id", on.page(update));
+  app.post("/proposals/:id/cover", on.page(cover));
+  app.post("/proposals/:id/sections", on.page(addSection));
+  app.post("/sections/:id", on.page(updateSection));
+  app.post("/sections/:id/move", on.page(moveSection));
+  app.post("/sections/:id/delete", on.page(deleteSection));
+  app.post("/sections/:id/image", on.page(sectionImage));
+  app.get("/proposals/:id/preview", on.page(preview));
+  app.get("/proposals/:id/send", on.page(sendPage));
+  app.post("/proposals/:id/send", on.page(sendOut));
+  app.post("/proposals/:id/follow-up", on.page(followUp));
+  app.post("/proposals/:id/draft", on.page(toDraft));
+  app.post("/proposals/:id/questions/:qid", on.page(answer));
+  app.post("/proposals/:id/duplicate", on.page(duplicate));
+  app.post("/proposals/:id/template", on.page(saveAsTemplate));
+  app.post("/proposals/:id/delete", on.page(remove));
+  app.get("/templates", on.page(templates));
+  app.get("/prices", on.page(prices));
+  app.post("/prices", on.page(addPrice));
+  app.post("/prices/:id", on.page(changePrice));
+  app.post("/prices/:id/delete", on.page(deletePrice));
+  app.use("/settings", on.guard(adminOnly));
+  app.use("/settings/*", on.guard(adminOnly));
+  app.use("/export.csv", on.guard(adminOnly));
+  app.get("/settings", on.page(settings));
+  app.post("/settings", on.page(saveSettings));
+  app.post("/settings/keys", on.page(createKey));
+  app.post("/settings/keys/:id/revoke", on.page(revokeKey));
+  app.post("/settings/logo", on.page(logo));
+  app.post("/settings/webhook-test", on.page(webhookTest));
+  app.post("/settings/email-test", on.page(emailTest));
+  app.get("/export.csv", on.page(download));
 };

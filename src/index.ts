@@ -5,16 +5,15 @@ import { serve as inngestServe } from "inngest/hono";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { api } from "./api.js";
 import { sql } from "./db.js";
-import { demoRoutes, isDemo } from "./demo.js";
+import { demoRoutes } from "./demo.js";
 import { functions } from "./functions.js";
-import { gate, isApiPath, reference, uploadedFile, wantsJson } from "./gate.js";
+import { gate, uploadedFile } from "./gate.js";
+import { io } from "./io.js";
 import { clientRoutes } from "./routes/client.js";
+import { crashed, gateAnswer, landingPage, missing } from "./routes/site.js";
 import { staffRoutes } from "./routes/staff.js";
-import * as store from "./store.js";
-import { landing } from "./views/landing.js";
-import { message } from "./views/parts.js";
 import { css } from "./views/styles.js";
-import { notFound, render, who } from "./web.js";
+import { on, send, who } from "./web.js";
 import { devStub, env, inngest, isStaff, log } from "./whisk.js";
 
 if (process.env.SENTRY_DSN) {
@@ -90,42 +89,29 @@ if (stubbed) {
 }
 
 demoRoutes(app);
-clientRoutes(app);
+clientRoutes(app, on);
 
 app.route("/api/v1", api);
 
 app.use("*", async (c, next) => {
-  const decision = gate({ path: c.req.path, method: c.req.method, staff: isStaff(who(c)), demo: isDemo() });
+  const decision = gate({ path: c.req.path, method: c.req.method, staff: isStaff(who(c)), demo: io.demo });
   const answers = {
     pass: () => next(),
-    "demo-home": async () => c.redirect("/", 303),
-    "demo-landing": async () => {
-      const sample = (await store.proposals(false)).find((p) => p.status === "sent");
-      return render(c, (await store.settings()).business_name, landing((await store.settings()).business_name, sample?.token));
-    },
-    login: async () => c.redirect(`/.whisk/login?return=${encodeURIComponent(c.req.path)}`, 302),
-    "sign-in": () => render(c, "Sign in", message("Sign in to continue", "", { href: "/.whisk/login?return=/", label: "Sign in" }), { status: 403 }),
+    "demo-home": async () => send(c, gateAnswer("demo-home", c.req.path)),
+    "demo-landing": async () => send(c, await landingPage(io)),
+    login: async () => send(c, gateAnswer("login", c.req.path)),
+    "sign-in": async () => send(c, gateAnswer("sign-in", c.req.path)),
   };
   return answers[decision]();
 });
-staffRoutes(app);
+staffRoutes(app, on);
 
-app.notFound((c) => {
-  const forApi = isApiPath(c.req.path);
-  return forApi ? c.json({ error: { code: "NOT_FOUND", message: "There is no such API endpoint.", fix: "GET /api/v1 lists the endpoints." } }, 404) : notFound(c);
-});
+app.notFound((c) => send(c, missing(c.req.path)));
 
 app.onError(async (err, c) => {
   log.error({ request_id: who(c).requestId, err: err.message, stack: err.stack }, "unhandled error");
   if (process.env.SENTRY_DSN) (await import("@sentry/node")).captureException(err);
-  const ref = reference(who(c).requestId);
-  const asJson = wantsJson(c.req.path, c.req.header("accept"), c.req.header("content-type"));
-  if (asJson)
-    return c.json({ error: { code: "INTERNAL", message: "Something went wrong.", fix: `Try again. If it keeps happening, quote ${ref}.` } }, 500);
-  return c.html(
-    `<!doctype html><title>Something went wrong</title><body style="font-family:system-ui;max-width:36rem;margin:4rem auto;padding:0 1rem"><h1>Something went wrong</h1><p>Try again in a moment. If it keeps happening, quote this reference: ${ref}.</p><p><a href="/">Back</a></p></body>`,
-    500,
-  );
+  return send(c, crashed({ path: c.req.path, header: (n) => c.req.header(n) }, who(c).requestId));
 });
 
 const server = nodeServe({ fetch: app.fetch, port: Number(env("PORT", "8080")), hostname: "0.0.0.0" }, (info) => log.info({ port: info.port }, "listening"));

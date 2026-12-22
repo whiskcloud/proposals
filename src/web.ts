@@ -1,44 +1,39 @@
 //purity:shell
-import type { Context } from "hono";
-import { guestFor, isDemo } from "./demo.js";
-import * as store from "./store.js";
-import { layout, type Html, type Tab } from "./views/layout.js";
-import { message } from "./views/parts.js";
-import { imageUrl, lastValues, posInt } from "./values.js";
-import { devStub, identity, type Identity } from "./whisk.js";
+import type { Context, MiddlewareHandler } from "hono";
+import type { Answer, On, Page, PageRequest } from "./answers.js";
+import { guestFor } from "./demo.js";
+import { io } from "./io.js";
+import { layout } from "./views/layout.js";
+import { identity, type Identity } from "./whisk.js";
 
 export const who = (c: Context): Identity => guestFor(c, identity((n) => c.req.header(n)));
 
-export const actor = (id: Identity) => id.name?.trim() || id.email || "Someone";
+const render = async (c: Context, page: Page) =>
+  c.html(layout({ s: await io.store.settings(), id: who(c), title: page.title, tab: page.tab, body: page.body, unanswered: await io.store.unansweredCount(), demo: io.demo }), page.status ?? 200);
 
-export const render = async (c: Context, title: string, body: Html, opts: { tab?: Tab; status?: 200 | 400 | 403 | 404 | 409 } = {}) =>
-  c.html(layout({ s: await store.settings(), id: who(c), title, tab: opts.tab, body, unanswered: await store.unansweredCount(), demo: isDemo() }), opts.status ?? 200);
-
-export const notFound = (c: Context, what = "page") =>
-  render(c, "Not found", message(`No such ${what}`, "", { href: "/", label: "All proposals" }), { status: 404 });
-
-export { posInt };
-
-export const idParam = (c: Context, name = "id") => posInt(c.req.param(name));
-
-const flashes: Record<string, string> = {
-  saved: "Saved.",
-  sent: "Sent.",
-  marked: "Marked as sent. Copy the link and send it yourself.",
-  draft: "Back to draft. The link shows it as not ready until you send it again.",
-  copied: "Copy made.",
-  template: "Saved as a template.",
-  answered: "Answer sent.",
-  followed: "Follow-up sent.",
-  deleted: "Deleted.",
-  test: "Test sent. It shows below in a moment.",
-  key_off: "Key turned off. Anything using it stops working now.",
+export const send = async (c: Context, answer: Answer) => {
+  if (answer.body) return render(c, answer);
+  if (answer.to) return c.redirect(answer.to, answer.status);
+  if (answer.doc) return c.html(answer.doc, answer.status, answer.headers);
+  return c.body(answer.raw as string, answer.status as 200, answer.headers);
 };
-export const flash = (c: Context) => flashes[c.req.query("ok") ?? ""];
 
-export const form = async (c: Context) => lastValues(await c.req.parseBody({ all: true }));
+const requestOf = (c: Context): PageRequest => ({
+  who: who(c),
+  path: c.req.path,
+  header: (name) => c.req.header(name),
+  param: (name) => c.req.param(name),
+  query: (name) => c.req.query(name),
+  form: () => c.req.parseBody({ all: true }),
+  json: () => c.req.json().catch(() => ({})),
+});
 
-export const img = (uploadId: string, w: number) => imageUrl(uploadId, w, devStub());
+const guard =
+  (check: (req: PageRequest) => Answer | undefined): MiddlewareHandler =>
+  async (c, next) => {
+    const answer = check(requestOf(c));
+    if (answer) return send(c, answer);
+    await next();
+  };
 
-export const baseUrl = () => (process.env.WHISK_PUBLIC_URL ?? `http://localhost:${process.env.PORT ?? 8080}`).replace(/\/$/, "");
-export const clientLink = (token: string) => `${baseUrl()}/p/${token}`;
+export const on: On = { page: (handler) => async (c) => send(c, await handler(io, requestOf(c))), guard };

@@ -61,3 +61,12 @@ export const signatureFrom = (kind: "drawn" | "typed", strokes: Point[][], name:
 export type Dock = { pastCover: boolean; atEnd: boolean };
 export const docked = (d: Dock, next: Partial<Dock>): Dock => ({ ...d, ...next });
 export const showsDock = (d: Dock) => d.pastCover && !d.atEnd;
+
+export const penPath = (stroke: readonly Point[]) => {
+  const [dot, more] = stroke;
+  return more ? stroke : [...stroke, [dot[0] + 1, dot[1]] as Point];
+};
+
+export const inkScale = (width: number, height: number) => [width / 1000, 0, 0, height / 300, 0, 0] as const;
+
+export const canvasSize = (width: number, height: number, ratio: number) => ({ width: String(width * ratio), height: String(height * ratio) });

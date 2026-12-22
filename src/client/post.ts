@@ -1,13 +1,12 @@
 //purity:shell
-import { altchaHeader, batchFrom, challengeIn, mayBeChallenge, solutionIn, type Answer, type Challenge } from "./challenge.js";
+import { altchaHeader, batchAt, challengeIn, mayBeChallenge, solutionIn, type Answer, type Challenge } from "./challenge.js";
 
 export { problem, type Answer } from "./challenge.js";
 
 const solveFrom = async (c: Challenge, start: number): Promise<string | null> => {
-  const beyond = start > c.maxnumber;
-  if (beyond) return null;
+  const batch = batchAt(c, start);
+  if (!batch) return null;
   const enc = new TextEncoder();
-  const batch = batchFrom(start, c.maxnumber);
   const hashes = await Promise.all(batch.map((n) => crypto.subtle.digest("SHA-256", enc.encode(c.salt + n))));
   const solution = solutionIn(c, batch, hashes);
   return solution ? btoa(solution) : solveFrom(c, start + 500);

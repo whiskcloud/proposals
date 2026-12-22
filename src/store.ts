@@ -43,7 +43,7 @@ export const settings = async (): Promise<Settings> => {
   return s ?? defaults;
 };
 
-export const saveSettings = (s: Partial<Settings>) => {
+export const saveSettings = (s: Partial<Settings>): Promise<unknown> => {
   const cols = Object.keys(s) as (keyof Settings)[];
   return cols.length ? sql`update settings set ${sql(s, cols)}, updated_at = now() where id = 1` : Promise.resolve();
 };
@@ -82,7 +82,7 @@ export const createProposal = async (f: ProposalFields & { is_template?: boolean
   return row.id;
 };
 
-export const updateProposal = (id: number, f: Partial<ProposalFields & { cover_upload_id: string | null }>) => {
+export const updateProposal = (id: number, f: Partial<ProposalFields & { cover_upload_id: string | null }>): Promise<unknown> => {
   const keys = Object.keys(f) as (keyof typeof f)[];
   return keys.length ? sql`update proposals set ${sql(f, keys)}, updated_at = now() where id = ${id}` : Promise.resolve();
 };
@@ -127,7 +127,7 @@ export const addSection = async (proposalId: number, s: Pick<Section, "kind" | "
   return row.id;
 };
 
-export const updateSection = (id: number, s: Partial<Pick<Section, "heading" | "body" | "pick_one" | "image_upload_id">>) => {
+export const updateSection = (id: number, s: Partial<Pick<Section, "heading" | "body" | "pick_one" | "image_upload_id">>): Promise<unknown> => {
   const keys = Object.keys(s) as (keyof typeof s)[];
   return keys.length ? sql`update sections set ${sql(s, keys)} where id = ${id}` : Promise.resolve();
 };

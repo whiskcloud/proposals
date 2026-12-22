@@ -1,7 +1,8 @@
 //purity:shell
 import { holder } from "./holder.js";
-import { post, postForm, problem } from "./post.js";
-import { asButton, autosaved, hidesRange, progressText, refused, savedText, staysNative, textEntries, type Autosave } from "./staff-rules.js";
+import { post, postForm } from "./post.js";
+import { autosave, submitForm, uploadFile, type Stored } from "./staff-flows.js";
+import { asButton, autosaved, hidesRange, savedText, textEntries, type Autosave } from "./staff-rules.js";
 
 const $$ = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => [...root.querySelectorAll<T>(sel)];
 const demo = document.body.hasAttribute("data-demo");
@@ -18,12 +19,9 @@ const flashSaved = (f: HTMLFormElement, ok: boolean, text?: string) =>
 
 $$<HTMLFormElement>("form[data-autosave]").forEach((f) => {
   const state = holder<Autosave, Partial<Autosave>>({ timer: undefined, pending: false }, autosaved);
-  const save = async () => {
+  const save = () => {
     state.send({ timer: undefined, pending: false });
-    const res = await postForm(f.action, fieldsOf(f), { "x-autosave": "1" }).catch(() => null);
-    if (res?.ok) return flashSaved(f, true);
-    const body = res ? ((await res.json().catch(() => ({}))) as { error?: { message?: string } }) : {};
-    flashSaved(f, false, body.error?.message ?? "No connection");
+    void autosave({ send: () => postForm(f.action, fieldsOf(f), { "x-autosave": "1" }), show: (ok, text) => flashSaved(f, ok, text) });
   };
   const soon = () => {
     clearTimeout(state.read().timer);
@@ -41,48 +39,50 @@ $$<HTMLFormElement>("form[data-autosave]").forEach((f) => {
   });
 });
 
-document.addEventListener("submit", async (e) => {
-  const f = e.target as HTMLFormElement;
-  const declined = f.dataset.confirm ? !confirm(f.dataset.confirm) : false;
-  if (declined) return e.preventDefault();
-  const native = staysNative(demo, f.method);
-  if (native) return;
-  e.preventDefault();
-  const res = await postForm(f.action, fieldsOf(f, e.submitter)).catch(() => null);
-  if (!res) return alert("No connection. Try again.");
-  if (res.redirected) return location.assign(res.url);
-  const page = new DOMParser().parseFromString(await res.text(), "text/html");
+const replacePage = (html: string) => {
+  const page = new DOMParser().parseFromString(html, "text/html");
   document.body.replaceWith(document.adoptNode(page.body));
+};
+
+document.addEventListener("submit", (e) => {
+  const f = e.target as HTMLFormElement;
+  void submitForm({
+    question: f.dataset.confirm,
+    demo,
+    method: f.method,
+    confirm: (question) => confirm(question),
+    stop: () => e.preventDefault(),
+    send: () => postForm(f.action, fieldsOf(f, e.submitter)),
+    alert: (text) => alert(text),
+    go: (url) => location.assign(url),
+    replace: replacePage,
+  });
 });
 
-$$<HTMLLabelElement>("[data-upload]").forEach((label) => {
-  const input = label.querySelector<HTMLInputElement>("input[type=file]")!;
-  const status = label.parentElement?.querySelector<HTMLElement>("[data-upload-status]");
-  const say = (t: string) => status?.replaceChildren(t);
-  const url = label.dataset.upload!;
-  input.addEventListener("change", async () => {
-    const file = input.files?.[0];
-    if (!file) return;
-    say("Getting ready…");
-    const ask = await post(url, { filename: file.name, content_type: file.type || "image/jpeg", size: file.size }).catch(() => null);
-    if (!ask?.ok) return say(ask ? problem(ask) : "No connection. Try again.");
-    const up = ask.body as { id: string; url: string; fields: Record<string, string> };
+const storeFile = (up: Stored, file: File, onProgress: (loaded: number, total: number) => void) =>
+  new Promise<number>((resolve, reject) => {
     const form = new FormData();
     Object.entries(up.fields ?? {}).forEach(([k, v]) => form.append(k, v));
     form.append("file", file);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", up.url);
-    xhr.upload.addEventListener("progress", (e) => e.lengthComputable && say(progressText(e.loaded, e.total)));
-    xhr.addEventListener("error", () => say("The upload failed. Try again."));
-    xhr.addEventListener("load", async () => {
-      const rejected = refused(xhr.status);
-      if (rejected) return say(`Storage refused the file (${xhr.status}).`);
-      say("Saving…");
-      const saved = await post(url, { upload_id: up.id }).catch(() => null);
-      if (saved?.ok) location.reload();
-      else say(saved ? problem(saved) : "Uploaded, but not saved. Try again.");
-    });
+    xhr.upload.addEventListener("progress", (e) => e.lengthComputable && onProgress(e.loaded, e.total));
+    xhr.addEventListener("error", reject);
+    xhr.addEventListener("load", () => resolve(xhr.status));
     xhr.send(form);
+  });
+
+$$<HTMLLabelElement>("[data-upload]").forEach((label) => {
+  const input = label.querySelector<HTMLInputElement>("input[type=file]")!;
+  const status = label.parentElement?.querySelector<HTMLElement>("[data-upload-status]");
+  const url = label.dataset.upload!;
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    void uploadFile(
+      { say: (t) => status?.replaceChildren(t), post: (data) => post(url, data), store: (up, onProgress) => storeFile(up, file, onProgress), reload: () => location.reload() },
+      file,
+    );
   });
 });
 

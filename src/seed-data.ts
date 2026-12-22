@@ -184,12 +184,70 @@ export const expiryDay = (now: number, days: number | undefined) => (days === un
 
 export const hoursBefore = (now: number, hours: number | undefined) => (hours === undefined ? null : new Date(now - hours * 3600000));
 
-export const bodyOf = (s: SectionSeed) => (s.kind === "text" ? s.body : s.body ?? "");
-
-export const picksOne = (s: SectionSeed) => s.kind === "pricing" && !!s.pick_one;
-
-export const pricedItems = (s: SectionSeed) => (s.kind === "pricing" ? s.items.map(item) : undefined);
-
 export type Timeline = { created?: number; sent?: number; viewed?: [first: number, last: number, count: number]; decided?: number };
 
 export const lastTouched = (f: Timeline) => Math.min(f.created ?? 1, f.sent ?? Infinity, f.viewed?.[1] ?? Infinity, f.decided ?? Infinity);
+
+export const proposalRow = (p: ProposalSeed, now: number, opts: { template?: boolean; expires?: number }) => ({
+  title: p.title,
+  subtitle: p.subtitle,
+  client_name: p.client[0],
+  client_company: p.client[1],
+  client_email: p.client[2],
+  currency: "USD",
+  tax_mode: "exclusive" as const,
+  gst_rate_bp: 800,
+  discount_bp: (p.discount ?? 0) * 100,
+  deposit_bp: (p.deposit ?? 0) * 100,
+  expires_on: expiryDay(now, opts.expires),
+  is_template: opts.template ?? false,
+  ...owner,
+});
+
+export const sectionRows = (p: ProposalSeed) =>
+  p.sections.map((s) => ({
+    section: { kind: s.kind, heading: s.heading, body: s.kind === "text" ? s.body : s.body ?? "", pick_one: s.kind === "pricing" && !!s.pick_one },
+    items: s.kind === "pricing" ? s.items.map(item) : undefined,
+  }));
+
+export const timelineRow = (f: Timeline, now: number) => {
+  const ago = (h: number) => new Date(now - h * 3600000);
+  return {
+    created: ago(f.created ?? 1),
+    updated: ago(lastTouched(f)),
+    sentHours: f.sent ?? null,
+    sent: hoursBefore(now, f.sent),
+    firstViewed: f.viewed ? ago(f.viewed[0]) : null,
+    lastViewed: f.viewed ? ago(f.viewed[1]) : null,
+    views: f.viewed?.[2] ?? 0,
+  };
+};
+
+export type Happening = [kind: string, actor: string, hours: number, detail?: string];
+
+const jordan = owner.owner_name;
+const sarahAsks = [
+  "Can we move our current booking system across, or do we start fresh?",
+  "Does the care plan include changes to opening hours and holiday notices?",
+] as const;
+
+export const webQuestions = { first: sarahAsks[0], second: sarahAsks[1] };
+
+export const activityOf = {
+  webStart: [["created", jordan, 52], ["sent", jordan, 48, "Emailed to sarah@maplestreetdental.example.com"], ["viewed", "Sarah Mitchell", 30, "Opened for the first time"]],
+  webAnswered: [["question", "Sarah Mitchell", 29, sarahAsks[0]], ["answer", jordan, 26]],
+  webAsked: [["question", "Sarah Mitchell", 2, sarahAsks[1]]],
+  coffee: [["created", jordan, 200], ["sent", jordan, 190], ["viewed", "Emily Brooks", 180, "Opened for the first time"], ["accepted", "Emily Brooks", 170]],
+  office: [["created", jordan, 3]],
+  retainer: [["created", jordan, 30], ["sent", jordan, 28, "Emailed to olivia@lakesidept.example.com"]],
+  shoot: [["sent", jordan, 390], ["declined", "David Kim", 300, "We've decided to shoot in-house this season."]],
+} satisfies Record<string, Happening[]>;
+
+export const sampleSignature = (accepted: Date) => ({
+  name: "Emily Brooks",
+  email: "emily@tidewatercoffee.example.com",
+  signature: { kind: "typed" as const, text: "Emily Brooks" },
+  ip: "203.0.113.24",
+  user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)",
+  accepted_at: accepted.toISOString(),
+});

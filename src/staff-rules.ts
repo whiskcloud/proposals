@@ -1,6 +1,8 @@
 import * as edit from "./editing.js";
-import { csv, isEmail, isLocked, isPublicUrl, shownStatus, statusLabel, text, type Proposal } from "./model.js";
+import { replyTo } from "./api-rules.js";
+import { csv, isEmail, isPublicUrl, shownStatus, statusLabel, text, type Proposal } from "./model.js";
 import type { Settings } from "./store.js";
+import { posInt } from "./values.js";
 import * as views from "./views/staff.js";
 
 export const formFields = (body: Readonly<Record<string, unknown>>): edit.Fields =>
@@ -34,19 +36,7 @@ export const homeList = (all: Proposal[], show: string | undefined, now: Date) =
   return { filter: filter.key, list: all.filter((p) => filter.test(shownStatus(p, now))) };
 };
 
-export const isTemplate = (p: Pick<Proposal, "is_template">) => p.is_template;
-
-export const lockedOrNot = (p: Proposal) => ({ p, locked: isLocked(p) });
-
 export const moveDirection = (by: string | undefined): -1 | 1 => (by === "-1" ? -1 : 1);
-
-export const changesShape = (f: edit.Fields) => edit.one(f, "add") !== undefined || edit.one(f, "remove") !== undefined;
-
-export const isPricing = (s: { kind: string }) => s.kind === "pricing";
-
-export const removes = (f: edit.Fields, name: "cover" | "logo") => edit.one(f, name) === "remove";
-
-export const addsFromList = (f: edit.Fields) => edit.one(f, "add") === "list";
 
 export const newKind = (v: string | undefined) => (edit.isNewKind(v) ? v : undefined);
 
@@ -68,10 +58,40 @@ export const settingsError = (next: Partial<Settings>) => {
   return "";
 };
 
-export const needsSecret = (next: Partial<Settings>, current: Settings) => !!next.webhook_url && !current.webhook_secret;
-
 export const exportCsv = (proposals: readonly Proposal[], now: Date, link: (token: string) => string) =>
   csv(
     ["id", "title", "client", "company", "email", "status", "value", "currency", "sent", "first_opened", "views", "decided", "valid_until", "link"],
     proposals.map((p) => [p.id, p.title, p.client_name, p.client_company, p.client_email, statusLabel[shownStatus(p, now)], (p.value_cents / 100).toFixed(2), p.currency, p.sent_at ?? "", p.first_viewed_at ?? "", p.view_count, p.decided_at ?? "", p.expires_on ?? "", link(p.token)]),
   );
+
+export const proposalChange = (f: edit.Fields, p: Proposal) => ({ ...edit.proposalFields(f, p), ...(edit.one(f, "cover") === "remove" ? { cover_upload_id: null } : {}) });
+
+export const listPick = (f: edit.Fields) => (edit.one(f, "add") === "list" ? posInt(edit.one(f, "from_list")) : undefined);
+
+export const sectionEdit = (f: edit.Fields, s: { id: number; kind: string }, p: Proposal) => ({
+  pricing: s.kind === "pricing",
+  reshaped: edit.one(f, "add") !== undefined || edit.one(f, "remove") !== undefined,
+  to: back(p, undefined, `#s${s.id}`),
+});
+
+export const sending = (f: edit.Fields, p: Proposal, by: { email: string }) => {
+  const form = sendForm(f, p);
+  return {
+    ...form,
+    fields: { client_name: form.name, client_email: form.to },
+    detail: form.byEmail ? `Emailed to ${form.to}` : "Link copied",
+    note: text(edit.one(f, "note"), 4000),
+    replyTo: replyTo(by, p),
+    done: form.byEmail ? "sent" : "marked",
+  };
+};
+
+export const editedSettings = (f: edit.Fields, current: Settings, demo: boolean, newSecret: () => string) => {
+  const next = edit.settingsFields(f, current, demo);
+  const error = settingsError(next);
+  if (error) return { error };
+  const secret = next.webhook_url && !current.webhook_secret ? { webhook_secret: newSecret() } : {};
+  return { save: { ...next, ...secret, ...(edit.one(f, "logo") === "remove" ? { logo_upload_id: null } : {}) } };
+};
+
+export const itemById = <T extends { id: number }>(items: readonly T[], id: number) => items.find((i) => i.id === id);
